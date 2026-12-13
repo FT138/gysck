@@ -373,13 +373,16 @@
   // 所以请后台小函数 extract-cover 在服务器端打开链接找封面图。
   var coverTimer = null;
   var coverBusy = false;
+  var pendingSave = false;                        // 提取完成后是否自动保存
+  var extractState = { link: "", done: false };   // 当前链接的提取状态
   function tryExtractCover(url, manual) {
     url = url || extractUrl($("f-link").value);
     var hint = $("cover-hint");
     if (!url) { if (manual) hint.textContent = "先把链接粘贴进来。"; return; }
     if (coverBusy) return;
     coverBusy = true;
-    hint.textContent = "正在自动提取封面…";
+    extractState = { link: url, done: false };
+    hint.textContent = pendingSave ? "正在提取封面和数据，请稍候…" : "正在自动提取封面…";
     sb.functions.invoke("extract-cover", { body: { url: url } })
       .then(function (res) {
         coverBusy = false;
@@ -411,11 +414,20 @@
         hint.textContent = got.length
           ? "已自动提取：" + got.join("、") + "。"
           : "这条没提取到封面和数据（小红书/视频号经常拿不到），可以手动填，或者先空着。";
+        flushPendingSave();
       })
       .catch(function () {
         coverBusy = false;
         hint.textContent = "自动提取没成功，可以手动填封面图链接。";
+        flushPendingSave();
       });
+  }
+
+  // 若有"等提取完再保存"的请求，现在执行保存
+  function flushPendingSave() {
+    if (!pendingSave) return;
+    pendingSave = false;
+    doSave();
   }
 
   function submitEdit(e) {
@@ -433,6 +445,23 @@
         return;
       }
     }
+    // 封面还空着，且这条链接正在提取 / 还没提取过：先等提取完成再保存，
+    // 避免手动点保存太快，把还没回来的封面和数据存成空。
+    var coverEmpty = !$("f-cover").value.trim();
+    var extractingThis = coverBusy && extractState.link === link;
+    var notExtractedYet = extractState.link !== link;
+    if (coverEmpty && (extractingThis || (notExtractedYet && /^https?:\/\//i.test(link)))) {
+      pendingSave = true;
+      $("edit-submit").disabled = true;
+      $("edit-error").textContent = "正在提取封面和数据，请稍候…";
+      if (!coverBusy) tryExtractCover(link, false);
+      return;
+    }
+    doSave();
+  }
+
+  function doSave() {
+    var link = extractUrl($("f-link").value) || $("f-link").value.trim();
     var payload = {
       platform: $("f-platform").value,
       status: $("f-status").value,
