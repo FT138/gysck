@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>素材库</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- 登录 / 注册 -->
+<div id="auth-view" class="auth-wrap hidden">
+  <div class="auth-card">
+    <h1 id="auth-title">素材库</h1>
+    <p class="auth-sub">抖音 · 小红书 · 视频号 素材一起收集、一起用</p>
+    <div class="auth-tabs">
+      <button id="tab-login" class="auth-tab active" type="button">登录</button>
+      <button id="tab-register" class="auth-tab" type="button">注册</button>
+    </div>
+    <form id="auth-form">
+      <label>邮箱
+        <input id="auth-email" type="email" required autocomplete="email" placeholder="you@example.com">
+      </label>
+      <label>密码
+        <input id="auth-password" type="password" required autocomplete="current-password" placeholder="至少 6 位">
+      </label>
+      <button id="auth-submit" class="btn btn-primary btn-block" type="submit">登录</button>
+      <p id="auth-error" class="error-text"></p>
+      <p id="auth-hint" class="hint-text"></p>
+    </form>
+  </div>
+</div>
+
+<!-- 待审核 -->
+<div id="pending-view" class="auth-wrap hidden">
+  <div class="auth-card">
+    <h1>等待管理员审核</h1>
+    <p class="auth-sub">你的账号已经注册好了，还差管理员点通过。通过之后刷新这个页面就能进素材库。</p>
+    <p class="hint-text" id="pending-email"></p>
+    <button id="pending-refresh" class="btn btn-primary btn-block" type="button">刷新看看</button>
+    <button id="pending-logout" class="btn btn-ghost btn-block" type="button">退出登录</button>
+  </div>
+</div>
+
+<!-- 主界面 -->
+<div id="app-view" class="hidden">
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="logo">素材库</span>
+      <span id="stat-total" class="stat-chip"></span>
+    </div>
+    <div class="topbar-right">
+      <button id="btn-admin" class="btn btn-ghost hidden" type="button">成员管理</button>
+      <span id="user-chip" class="user-chip"></span>
+      <button id="btn-logout" class="btn btn-ghost" type="button">退出</button>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <div class="platform-tabs" id="platform-tabs">
+      <button data-platform="all" class="ptab active" type="button">全部</button>
+      <button data-platform="douyin" class="ptab" type="button">抖音</button>
+      <button data-platform="xiaohongshu" class="ptab" type="button">小红书</button>
+      <button data-platform="shipinhao" class="ptab" type="button">视频号</button>
+      <button data-platform="other" class="ptab" type="button">其他</button>
+    </div>
+    <div class="toolbar-row">
+      <input id="search-input" type="search" placeholder="搜标题、文案、标签、备注…">
+      <select id="status-filter">
+        <option value="all">全部状态</option>
+        <option value="todo">待分析</option>
+        <option value="analyzed">已分析</option>
+        <option value="used">已用</option>
+        <option value="dropped">弃用</option>
+      </select>
+      <select id="sort-select">
+        <option value="newest">最新在前</option>
+        <option value="likes">点赞最高</option>
+        <option value="favorites">收藏最高</option>
+        <option value="comments">评论最多</option>
+      </select>
+      <button id="btn-add" class="btn btn-primary" type="button">＋ 添加素材</button>
+    </div>
+    <div id="active-tag" class="active-tag hidden"></div>
+  </div>
+
+  <main>
+    <div id="loading" class="empty-tip">加载中…</div>
+    <div id="empty" class="empty-tip hidden">还没有素材，点右上角「添加素材」加第一条。</div>
+    <div id="grid" class="grid"></div>
+  </main>
+</div>
+
+<!-- 添加 / 编辑素材 -->
+<div id="edit-modal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="edit-title">添加素材</h2>
+      <button class="icon-btn" data-close="edit-modal" type="button">✕</button>
+    </div>
+    <form id="edit-form" class="form-grid">
+      <label>平台
+        <select id="f-platform">
+          <option value="douyin">抖音</option>
+          <option value="xiaohongshu">小红书</option>
+          <option value="shipinhao">视频号</option>
+          <option value="other">其他</option>
+        </select>
+      </label>
+      <label>状态
+        <select id="f-status">
+          <option value="todo">待分析</option>
+          <option value="analyzed">已分析</option>
+          <option value="used">已用</option>
+          <option value="dropped">弃用</option>
+        </select>
+      </label>
+      <label class="span2">链接 *
+        <input id="f-link" type="text" inputmode="url" required placeholder="粘贴链接，或整段分享文字（自动识别平台和标题）">
+      </label>
+      <label class="span2">标题
+        <input id="f-title" type="text" placeholder="这条素材讲什么">
+      </label>
+      <label class="span2">封面图链接
+        <input id="f-cover" type="url" placeholder="封面图片的网址，没有可以先空着">
+      </label>
+      <div class="span2 cover-preview-wrap"><img id="cover-preview" class="cover-preview hidden" alt="封面预览"></div>
+      <label class="span2">原文案
+        <textarea id="f-copy" rows="4" placeholder="把原文案粘贴进来，方便以后抄作业、改稿"></textarea>
+      </label>
+      <label class="span2">标签（用逗号或空格分开）
+        <input id="f-tags" type="text" placeholder="例如：电池, 脱保, 爆款结构">
+      </label>
+      <label>点赞数
+        <input id="f-likes" type="number" min="0" step="1" placeholder="0">
+      </label>
+      <label>收藏数
+        <input id="f-favorites" type="number" min="0" step="1" placeholder="0">
+      </label>
+      <label>评论数
+        <input id="f-comments" type="number" min="0" step="1" placeholder="0">
+      </label>
+      <label>备注
+        <input id="f-note" type="text" placeholder="为什么收这条、打算怎么用">
+      </label>
+      <p id="edit-error" class="error-text span2"></p>
+      <div class="modal-actions span2">
+        <button class="btn btn-ghost" data-close="edit-modal" type="button">取消</button>
+        <button id="edit-submit" class="btn btn-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- 素材详情 -->
+<div id="detail-modal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="d-title">素材详情</h2>
+      <button class="icon-btn" data-close="detail-modal" type="button">✕</button>
+    </div>
+    <div id="d-body"></div>
+    <div class="modal-actions">
+      <button id="d-delete" class="btn btn-danger hidden" type="button">删除</button>
+      <button id="d-edit" class="btn btn-ghost hidden" type="button">编辑</button>
+      <a id="d-open" class="btn btn-primary" href="#" target="_blank" rel="noopener">打开原链接</a>
+    </div>
+  </div>
+</div>
+
+<!-- 成员管理（管理员） -->
+<div id="admin-modal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>成员管理</h2>
+      <button class="icon-btn" data-close="admin-modal" type="button">✕</button>
+    </div>
+    <p class="hint-text">新注册的人先是「待审核」，点「通过」他才能进素材库。管理员能删任何素材、管所有成员。</p>
+    <div id="member-list"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="supabase.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
