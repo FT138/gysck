@@ -237,3 +237,6 @@ main { max-width: 1280px; margin: 0 auto; padding: 16px 20px 60px; width: 100%; 
   .grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
   .card-cover { height: 110px; }
 }
+.cover-row { display: flex; gap: 8px; align-items: center; }
+.cover-row input { flex: 1; }
+.cover-row .btn { white-space: nowrap; }

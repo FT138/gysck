@@ -122,7 +122,11 @@
         <input id="f-title" type="text" placeholder="这条素材讲什么">
       </label>
       <label class="span2">封面图链接
-        <input id="f-cover" type="url" placeholder="封面图片的网址，没有可以先空着">
+        <span class="cover-row">
+          <input id="f-cover" type="url" placeholder="粘贴链接后自动提取，也可以手动填">
+          <button type="button" id="btn-extract-cover" class="btn btn-ghost btn-sm">自动提取</button>
+        </span>
+        <span id="cover-hint" class="hint-text"></span>
       </label>
       <div class="span2 cover-preview-wrap"><img id="cover-preview" class="cover-preview hidden" alt="封面预览"></div>
       <label class="span2">原文案
@@ -139,6 +143,9 @@
       </label>
       <label>评论数
         <input id="f-comments" type="number" min="0" step="1" placeholder="0">
+      </label>
+      <label>分享数
+        <input id="f-shares" type="number" min="0" step="1" placeholder="0">
       </label>
       <label>备注
         <input id="f-note" type="text" placeholder="为什么收这条、打算怎么用">

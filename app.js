@@ -52,17 +52,24 @@
 
   // ---------- 初始化 ----------
   function init() {
+    // 先把登录页显示出来，避免连后台慢/失败时整页空白
+    show("auth-view");
     if (!cfg.SUPABASE_URL || cfg.SUPABASE_URL.indexOf("你的项目") !== -1) {
-      show("auth-view");
       $("auth-error").textContent = "还没配置数据库：请先按 README 把 config.js 里的 SUPABASE_URL 和 SUPABASE_ANON_KEY 填好。";
       return;
     }
-    sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY);
+    try {
+      sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY);
+    } catch (e) {
+      $("auth-error").textContent = "连接后台失败：" + (e && e.message ? e.message : e);
+      return;
+    }
     bindEvents();
     sb.auth.onAuthStateChange(function (_event, session) {
       handleSession(session);
     });
-    sb.auth.getSession().then(function (res) { handleSession(res.data.session); });
+    sb.auth.getSession().then(function (res) { handleSession(res.data.session); })
+      .catch(function () { show("auth-view"); });
   }
 
   function handleSession(session) {
@@ -75,11 +82,19 @@
     loadMyProfile();
   }
 
-  function loadMyProfile() {
+  function loadMyProfile(tries) {
+    tries = tries || 0;
     sb.from("profiles").select("*").eq("id", me.id).single().then(function (res) {
       if (res.error || !res.data) {
-        // 成员行还没建好（触发器稍有延迟），等一下重试
-        setTimeout(loadMyProfile, 1200);
+        // 成员行还没建好（触发器稍有延迟），等一下重试；重试多次还不行就把错误显示出来，别一直空白
+        if (tries < 8) {
+          setTimeout(function () { loadMyProfile(tries + 1); }, 1200);
+        } else {
+          show("auth-view");
+          $("auth-error").textContent = "读取成员信息失败：" +
+            (res.error ? res.error.message : "没有找到成员记录") +
+            "。请截图发给管理员，并确认数据库授权 SQL 已运行。";
+        }
         return;
       }
       myProfile = res.data;
@@ -187,7 +202,8 @@
           (tags ? '<div class="card-tags">' + tags + "</div>" : "") +
           '<div class="card-stats"><span>❤ ' + fmtNum(m.likes) + "</span>" +
             "<span>⭐ " + fmtNum(m.favorites) + "</span>" +
-            "<span>💬 " + fmtNum(m.comments_count) + "</span></div>" +
+            "<span>💬 " + fmtNum(m.comments_count) + "</span>" +
+            "<span>↗ " + fmtNum(m.shares_count) + "</span></div>" +
           '<div class="card-meta"><span>' + esc(adderName(m)) + "</span><span>" +
             fmtDate(m.created_at) + "</span></div>" +
         "</div></article>";
@@ -226,6 +242,7 @@
         "<span>❤ 点赞 " + fmtNum(m.likes) + "</span>" +
         "<span>⭐ 收藏 " + fmtNum(m.favorites) + "</span>" +
         "<span>💬 评论 " + fmtNum(m.comments_count) + "</span>" +
+        "<span>↗ 分享 " + fmtNum(m.shares_count) + "</span>" +
         "<span>添加人：" + esc(adderName(m)) + "</span>" +
         "<span>" + fmtDate(m.created_at) + "</span>" +
       "</div>" +
@@ -273,7 +290,9 @@
     $("f-likes").value = m && m.likes ? m.likes : "";
     $("f-favorites").value = m && m.favorites ? m.favorites : "";
     $("f-comments").value = m && m.comments_count ? m.comments_count : "";
+    $("f-shares").value = m && m.shares_count ? m.shares_count : "";
     $("f-note").value = m ? m.note : "";
+    $("cover-hint").textContent = "";
     updateCoverPreview();
     openModal("edit-modal");
   }
@@ -342,6 +361,61 @@
     }
     // 整段分享文本粘进来时，把链接框收拾成纯链接
     if (raw.trim() !== url) $("f-link").value = url;
+    // 封面还空着就自动提取（防抖，避免打字时反复请求）
+    if (!$("f-cover").value.trim()) {
+      clearTimeout(coverTimer);
+      coverTimer = setTimeout(function () { tryExtractCover(url, false); }, 700);
+    }
+  }
+
+  // ---------- 自动提取封面 ----------
+  // 网页自己打不开抖音/小红书页面（跨站限制+防爬），
+  // 所以请后台小函数 extract-cover 在服务器端打开链接找封面图。
+  var coverTimer = null;
+  var coverBusy = false;
+  function tryExtractCover(url, manual) {
+    url = url || extractUrl($("f-link").value);
+    var hint = $("cover-hint");
+    if (!url) { if (manual) hint.textContent = "先把链接粘贴进来。"; return; }
+    if (coverBusy) return;
+    coverBusy = true;
+    hint.textContent = "正在自动提取封面…";
+    sb.functions.invoke("extract-cover", { body: { url: url } })
+      .then(function (res) {
+        coverBusy = false;
+        var data = res && res.data;
+        if (res && res.error) {
+          hint.textContent = "自动提取没成功（后台函数可能还没部署），可以手动填封面图链接。";
+          return;
+        }
+        var got = [];
+        if (data && data.cover) {
+          if (!$("f-cover").value.trim() || manual) {
+            $("f-cover").value = data.cover;
+            updateCoverPreview();
+          }
+          got.push("封面");
+        }
+        if (data && data.stats) {
+          var fill = function (id, v, name) {
+            if (v > 0 && (!$(id).value.trim() || manual)) { $(id).value = v; got.push(name); }
+          };
+          fill("f-likes", data.stats.likes, "点赞");
+          fill("f-favorites", data.stats.favorites, "收藏");
+          fill("f-comments", data.stats.comments, "评论");
+          fill("f-shares", data.stats.shares, "分享");
+        }
+        if (data && data.title && !$("f-title").value.trim()) {
+          $("f-title").value = data.title;
+        }
+        hint.textContent = got.length
+          ? "已自动提取：" + got.join("、") + "。"
+          : "这条没提取到封面和数据（小红书/视频号经常拿不到），可以手动填，或者先空着。";
+      })
+      .catch(function () {
+        coverBusy = false;
+        hint.textContent = "自动提取没成功，可以手动填封面图链接。";
+      });
   }
 
   function submitEdit(e) {
@@ -370,6 +444,7 @@
       likes: parseInt($("f-likes").value, 10) || 0,
       favorites: parseInt($("f-favorites").value, 10) || 0,
       comments_count: parseInt($("f-comments").value, 10) || 0,
+      shares_count: parseInt($("f-shares").value, 10) || 0,
       note: $("f-note").value.trim()
     };
     $("edit-submit").disabled = true;
@@ -535,6 +610,7 @@
     $("f-cover").addEventListener("input", updateCoverPreview);
     $("f-link").addEventListener("input", onLinkInput);
     $("f-link").addEventListener("paste", function () { setTimeout(onLinkInput, 0); });
+    $("btn-extract-cover").addEventListener("click", function () { tryExtractCover("", true); });
     $("d-edit").addEventListener("click", function () {
       var m = materials.filter(function (x) { return x.id === detailId; })[0];
       if (m) openEdit(m);
