@@ -165,6 +165,69 @@
     return p.display_name || (p.email || "").split("@")[0];
   }
 
+  // ---------- 导出 Excel ----------
+  // 导出当前筛选结果（平台/状态/搜索/标签/排序都生效），生成真正的 .xlsx 文件。
+  function exportExcel() {
+    if (typeof window.XLSX === "undefined") {
+      toast("Excel 组件没加载好，请刷新页面再试。");
+      return;
+    }
+    var list = filtered();
+    if (!list.length) { toast("当前没有可导出的素材。"); return; }
+
+    var header = ["序号", "平台", "状态", "标题", "链接", "封面链接", "原文案", "标签",
+      "点赞数", "收藏数", "评论数", "分享数", "备注", "添加人", "添加日期"];
+    var rows = list.map(function (m, i) {
+      return [
+        i + 1,
+        PLATFORMS[m.platform] || m.platform || "",
+        STATUSES[m.status] || m.status || "",
+        m.title || "",
+        m.link || "",
+        m.cover_url || "",
+        m.copy_text || "",
+        (m.tags || []).join(", "),
+        Number(m.likes) || 0,
+        Number(m.favorites) || 0,
+        Number(m.comments_count) || 0,
+        Number(m.shares_count) || 0,
+        m.note || "",
+        adderName(m),
+        fmtDate(m.created_at)
+      ];
+    });
+
+    try {
+      var ws = XLSX.utils.aoa_to_sheet([header].concat(rows));
+      ws["!cols"] = [
+        { wch: 6 }, { wch: 10 }, { wch: 10 }, { wch: 36 }, { wch: 48 },
+        { wch: 48 }, { wch: 60 }, { wch: 20 }, { wch: 10 }, { wch: 10 },
+        { wch: 10 }, { wch: 10 }, { wch: 30 }, { wch: 16 }, { wch: 14 }
+      ];
+      var wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "素材库");
+      var buf = XLSX.write(wb, { bookType: "xlsx", type: "array" });
+      var blob = new Blob([buf], {
+        type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+      });
+      var d = new Date();
+      var stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, "0") +
+        String(d.getDate()).padStart(2, "0");
+      var a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "素材库-" + stamp + ".xlsx";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () {
+        URL.revokeObjectURL(a.href);
+        if (a.parentNode) a.parentNode.removeChild(a);
+      }, 1500);
+      toast("已导出 " + list.length + " 条素材到 Excel");
+    } catch (e) {
+      toast("导出失败：" + (e && e.message ? e.message : e));
+    }
+  }
+
   function render() {
     var list = filtered();
     $("stat-total").textContent = "共 " + materials.length + " 条";
@@ -635,6 +698,7 @@
     });
 
     $("btn-add").addEventListener("click", function () { openEdit(null); });
+    $("btn-export").addEventListener("click", exportExcel);
     $("edit-form").addEventListener("submit", submitEdit);
     $("f-cover").addEventListener("input", updateCoverPreview);
     $("f-link").addEventListener("input", onLinkInput);

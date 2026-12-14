@@ -91,6 +91,7 @@
         <option value="favorites">收藏最高</option>
         <option value="comments">评论最多</option>
       </select>
+      <button id="btn-export" class="btn btn-ghost" type="button" title="导出当前筛选结果为 Excel">导出 Excel</button>
       <button id="btn-add" class="btn btn-primary" type="button">＋ 添加素材</button>
     </div>
     <div id="active-tag" class="active-tag hidden"></div>
@@ -203,6 +204,7 @@
 
 <script src="supabase.js"></script>
 <script src="config.js"></script>
+<script src="vendor/xlsx.full.min.js"></script>
 <script src="app.js"></script>
 <script>
 if ('serviceWorker' in navigator) {

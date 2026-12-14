@@ -1,6 +1,6 @@
 /* 素材库 Service Worker
    策略：只缓存本站静态资源；Supabase 的登录/数据请求一律走网络，保证实时。 */
-const CACHE = 'sucaiku-static-v2';
+const CACHE = 'sucaiku-static-v3';
 const BASE = self.location.pathname.replace(/sw\.js$/, '');
 const ASSETS = [
   BASE,
@@ -9,6 +9,7 @@ const ASSETS = [
   BASE + 'app.js',
   BASE + 'config.js',
   BASE + 'supabase.js',
+  BASE + 'vendor/xlsx.full.min.js',
   BASE + 'manifest.webmanifest',
   BASE + 'icon-192.png',
   BASE + 'icon-512.png',
