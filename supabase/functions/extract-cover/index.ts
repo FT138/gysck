@@ -35,7 +35,7 @@ const BROWSERLESS_ENDPOINT = "https://production-ams.browserless.io/chromium/bql
 const BROWSERLESS_TIMEOUT_MS = 40_000;
 
 type Stats = { likes: number; favorites: number; comments: number; shares: number };
-type Extracted = { cover: string; title: string; stats: Stats; source: string };
+type Extracted = { cover: string; coverCandidates?: string[]; title: string; stats: Stats; source: string };
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -85,40 +85,53 @@ function hashStr(s: string): string {
 }
 
 // 把任意来源的封面下载并转存到本项目 Supabase Storage，返回永久公开链接
-async function persistCoverToStorage(imageUrl: string, keySeed: string): Promise<string> {
-  if (!/^https?:\/\//i.test(imageUrl)) return "";
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 20000);
-    const resp = await fetch(imageUrl, { signal: ctrl.signal });
-    clearTimeout(timer);
-    if (!resp.ok) return "";
-    const buf = await resp.arrayBuffer();
-    if (buf.byteLength < 100 || buf.byteLength > 8388608) return "";
+let lastPersistErr = "";
+async function persistCoverToStorage(imageUrls: string[], keySeed: string): Promise<string> {
+  lastPersistErr = "";
+  const candidates = imageUrls.filter((u) => /^https?:\/\//i.test(u));
+  for (const candidate of candidates) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 12000);
+      const resp = await fetch(candidate, {
+        headers: {
+          "User-Agent": MOBILE_UA,
+          Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          Referer: "https://www.douyin.com/",
+        },
+        signal: ctrl.signal,
+      });
+      const buf = await resp.arrayBuffer();
+      clearTimeout(timer);
+      if (!resp.ok) { lastPersistErr = "img_http_" + resp.status; continue; }
+      if (buf.byteLength < 100 || buf.byteLength > 8388608) { lastPersistErr = "img_size_" + buf.byteLength; continue; }
 
-    // 规范化 MIME：抖音/视频号常返回非标准 image/jpg，Storage 只接受 image/jpeg
-    const rawType = (resp.headers.get("content-type") || "image/jpeg").toLowerCase();
-    const contentType = rawType.includes("png") ? "image/png" :
-      rawType.includes("webp") ? "image/webp" :
-      rawType.includes("gif") ? "image/gif" : "image/jpeg";
-    const ext = contentType.split("/")[1];
-    const path = keySeed + "." + ext;
+      // 规范化 MIME：抖音/视频号常返回非标准 image/jpg，Storage 只接受 image/jpeg
+      const rawType = (resp.headers.get("content-type") || "image/jpeg").toLowerCase();
+      const contentType = rawType.includes("png") ? "image/png" :
+        rawType.includes("webp") ? "image/webp" :
+        rawType.includes("gif") ? "image/gif" : "image/jpeg";
+      const ext = contentType.split("/")[1];
+      const path = keySeed + "." + ext;
 
-    const up = await fetch(SUPABASE_URL + "/storage/v1/object/covers/" + path, {
-      method: "POST",
-      headers: {
-        apikey: ANON_KEY,
-        Authorization: "Bearer " + ANON_KEY,
-        "Content-Type": contentType,
-        "x-upsert": "true",
-      },
-      body: buf,
-    });
-    if (!up.ok) return "";
-    return SUPABASE_URL + "/storage/v1/object/public/covers/" + path;
-  } catch {
-    return "";
+      const up = await fetch(SUPABASE_URL + "/storage/v1/object/covers/" + path, {
+        method: "POST",
+        headers: {
+          apikey: ANON_KEY,
+          Authorization: "Bearer " + ANON_KEY,
+          "Content-Type": contentType,
+          "x-upsert": "true",
+        },
+        body: buf,
+      });
+      if (!up.ok) { lastPersistErr = "upload_http_" + up.status + "_" + (await up.text()).slice(0, 120); continue; }
+      lastPersistErr = "";
+      return SUPABASE_URL + "/storage/v1/object/public/covers/" + path;
+    } catch (e) {
+      lastPersistErr = String((e as Error)?.message || e);
+    }
   }
+  return "";
 }
 
 // ---------- 视频号：官方预览页匿名接口 ----------
@@ -186,20 +199,32 @@ function normalizeAweme(a: Record<string, unknown>): Extracted {
   const stats = getObj(a, "statistics", "stats");
   const video = getObj(a, "video", "video");
   const images = getArr(a, "images", "images");
-  let cover = "";
-  for (const k of ["cover", "origin_cover", "dynamic_cover"]) {
-    const c = video[k];
-    if (c && typeof c === "object" && !Array.isArray(c)) {
-      cover = firstUrl(c as Record<string, unknown>, "url_list", "urlList");
-      if (cover) break;
+  // 抖音每个候选链接的 x-signature 与其 host 绑定，必须保留原始候选列表逐一尝试
+  const candidates: string[] = [];
+  const collect = (obj: unknown, keys: string[]) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    const o = obj as Record<string, unknown>;
+    for (const k of keys) {
+      const arr = o[k];
+      if (Array.isArray(arr)) {
+        for (const u of arr) {
+          if (typeof u === "string" && u.trim()) {
+            const c = clean(u);
+            if (!candidates.includes(c)) candidates.push(c);
+          }
+        }
+      }
     }
+  };
+  for (const k of ["cover", "origin_cover", "dynamic_cover"]) {
+    collect(video[k], ["url_list", "urlList"]);
   }
-  if (!cover) cover = firstUrl(video, "cover_url_list", "coverUrlList") || firstUrl(video, "origin_cover_url_list", "originCoverUrlList");
-  if (!cover && images.length > 0 && images[0] && typeof images[0] === "object") {
-    cover = firstUrl(images[0] as Record<string, unknown>, "url_list", "urlList");
-  }
+  collect(video, ["cover_url_list", "coverUrlList", "origin_cover_url_list", "originCoverUrlList"]);
+  if (images.length > 0 && images[0]) collect(images[0], ["url_list", "urlList"]);
+  const cover = candidates[0] || "";
   return {
     cover: clean(cover),
+    coverCandidates: candidates,
     title: String(a["desc"] || "").trim().slice(0, 140),
     stats: {
       likes: toNum(stats["digg_count"] ?? stats["diggCount"]),
@@ -477,7 +502,9 @@ Deno.serve(async (req: Request) => {
 
   // 统一转存封面到本项目 Storage，避免临时签名过期
   const seed = platform + "/" + hashStr(url);
-  const permanent = result.cover ? await persistCoverToStorage(result.cover, seed) : "";
+  const coverUrls = result.coverCandidates && result.coverCandidates.length
+    ? result.coverCandidates : (result.cover ? [result.cover] : []);
+  const permanent = await persistCoverToStorage(coverUrls, seed);
   return json({
     cover: permanent || result.cover,
     title: result.title,
@@ -485,5 +512,6 @@ Deno.serve(async (req: Request) => {
     source: result.source,
     attempts,
     persisted: Boolean(permanent),
+    persistErr: lastPersistErr,
   });
 });
