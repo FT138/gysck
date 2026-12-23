@@ -1,10 +1,11 @@
-// 素材库：自动提取封面与互动数据（Supabase Edge Function）
-// 主路径：转发到已跑通的 Content-Scraper 线上提取服务（Browserless 真实浏览器渲染，
-//         可绕过抖音/小红书反爬），再把结果映射成网页期望的字段。
-// 视频号：weixin.qq.com/sph/ 走官方 finder-preview 匿名接口，可拿封面/文案/互动数据；
-//         封面链接带临时 token 会过期，下载后转存到 Supabase Storage 永久保存。
-// 重试：线上提取服务是免费版，首次调用常因冷启动返回空数据/超时，这里自动重试。
-// 兜底路径：Vercel 服务不可用时，退回直接解析分享页 og:image / 内嵌数据。
+// 素材库：自动提取封面与互动数据（Supabase Edge Function，独立版 v4）
+// 完全不依赖任何外部素材库项目：
+//   - 抖音：分享页 _ROUTER_DATA → 官方 aweme/detail API → Browserless 远程浏览器（可选，需配置 BROWSERLESS_API_KEY）
+//   - 小红书：笔记页 window.__INITIAL_STATE__
+//   - 视频号：channels.weixin.qq.com/finder-preview 匿名接口
+//   - 兜底：og:image / twitter:image
+// 所有平台提取到的封面统一转存到本项目的 Supabase Storage（covers bucket），
+// 返回永久公开链接，避免抖音/视频号临时签名链接过期。
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -12,15 +13,29 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
-const SCRAPER_ENDPOINT =
-  "https://content-scraperzip.vercel.app/api/materials/extract";
-const MAX_ATTEMPTS = 3;
-
+const SUPABASE_URL =
+  (Deno.env.get("SUPABASE_URL") || "https://ufzzeukqpfrnsyfjahth.supabase.co").replace(/\/+$/, "");
+const ANON_KEY =
+  Deno.env.get("SUPABASE_ANON_KEY") ||
+  "sb_publishable_YSu8HYsUqL7u_HVgpQSnww_rVrqt7MU";
+const MOBILE_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 " +
+  "(KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
+const DEFAULT_HEADERS = {
+  "User-Agent": MOBILE_UA,
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+};
 const SPH_HOST = "https://channels.weixin.qq.com";
 const SPH_FEED_API = SPH_HOST + "/finder-preview/api/feed/get_feed_info";
 const SPH_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const BROWSERLESS_ENDPOINT = "https://production-ams.browserless.io/chromium/bql";
+const BROWSERLESS_TIMEOUT_MS = 40_000;
+
+type Stats = { likes: number; favorites: number; comments: number; shares: number };
+type Extracted = { cover: string; title: string; stats: Stats; source: string };
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -37,7 +52,7 @@ function clean(u: string): string {
     .trim();
 }
 
-function parseNum(raw: unknown): number {
+function toNum(raw: unknown): number {
   if (typeof raw === "number" && isFinite(raw)) return Math.round(raw);
   const s = String(raw || "").replace(/,/g, "").trim();
   const m = s.match(/^([\d.]+)\s*(万|亿|千|w|k)?$/i);
@@ -50,49 +65,28 @@ function parseNum(raw: unknown): number {
   return Math.round(n);
 }
 
-function isGoodResult(d: any): boolean {
-  if (!d) return false;
-  const cover = String(d.coverImageUrl || "").trim();
-  const likes = parseNum(d.likeCount);
-  const favorites = parseNum(d.collectCount);
-  const comments = parseNum(d.commentCount);
-  const shares = parseNum(d.shareCount);
-  return !!cover || likes > 0 || favorites > 0 || comments > 0 || shares > 0;
+function findFirst(v: unknown, pred: (o: Record<string, unknown>) => boolean, depth = 0): Record<string, unknown> | null {
+  if (depth > 15 || v == null || typeof v !== "object") return null;
+  if (!Array.isArray(v)) {
+    const obj = v as Record<string, unknown>;
+    if (pred(obj)) return obj;
+  }
+  for (const child of Array.isArray(v) ? v : Object.values(v)) {
+    const f = findFirst(child, pred, depth + 1);
+    if (f) return f;
+  }
+  return null;
 }
 
-function mapResult(d: any, attempts: number) {
-  return json({
-    cover: String(d.coverImageUrl || "").trim(),
-    title: String(d.caption || "").trim(),
-    stats: {
-      likes: parseNum(d.likeCount),
-      favorites: parseNum(d.collectCount),
-      comments: parseNum(d.commentCount),
-      shares: parseNum(d.shareCount),
-    },
-    source: "scraper",
-    attempts,
-  });
+function hashStr(s: string): string {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return h.toString(36);
 }
 
-// —— 视频号：官方预览页匿名接口 ——
-function sphShortId(url: string): string {
-  let m = url.match(/weixin\.qq\.com\/sph\/([A-Za-z0-9_-]+)/i);
-  if (m) return m[1];
-  m = url.match(/finder-preview\/pages\/sph\?id=([A-Za-z0-9_-]+)/i);
-  if (m) return m[1];
-  m = url.match(/[?&]id=([A-Za-z0-9_-]+)/i);
-  return m ? m[1] : "";
-}
-
-// 把带临时 token 的封面下载下来，转存到 Supabase Storage，返回永久公开 URL
-async function persistCoverToStorage(imageUrl: string, id: string): Promise<string> {
-  const supabaseUrl =
-    (Deno.env.get("SUPABASE_URL") || "https://ufzzeukqpfrnsyfjahth.supabase.co").replace(/\/+$/, "");
-  // 用 publishable(anon) key 上传：bucket 已建好且配置了 anon insert policy。
-  // Edge Function 环境里 service_role key 不保证注入，故不依赖它。
-  const anonKey =
-    "sb_publishable_YSu8HYsUqL7u_HVgpQSnww_rVrqt7MU";
+// 把任意来源的封面下载并转存到本项目 Supabase Storage，返回永久公开链接
+async function persistCoverToStorage(imageUrl: string, keySeed: string): Promise<string> {
+  if (!/^https?:\/\//i.test(imageUrl)) return "";
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 20000);
@@ -102,32 +96,42 @@ async function persistCoverToStorage(imageUrl: string, id: string): Promise<stri
     const buf = await resp.arrayBuffer();
     if (buf.byteLength < 100 || buf.byteLength > 8388608) return "";
 
-    // 规范化 MIME：抖音/视频号常返回非标准的 image/jpg，Storage 只接受 image/jpeg
+    // 规范化 MIME：抖音/视频号常返回非标准 image/jpg，Storage 只接受 image/jpeg
     const rawType = (resp.headers.get("content-type") || "image/jpeg").toLowerCase();
     const contentType = rawType.includes("png") ? "image/png" :
       rawType.includes("webp") ? "image/webp" :
       rawType.includes("gif") ? "image/gif" : "image/jpeg";
     const ext = contentType.split("/")[1];
-    const path = "sph/" + id + "-" + Date.now() + "." + ext;
+    const path = keySeed + "." + ext;
 
-    const up = await fetch(supabaseUrl + "/storage/v1/object/covers/" + path, {
+    const up = await fetch(SUPABASE_URL + "/storage/v1/object/covers/" + path, {
       method: "POST",
       headers: {
-        apikey: anonKey,
-        Authorization: "Bearer " + anonKey,
+        apikey: ANON_KEY,
+        Authorization: "Bearer " + ANON_KEY,
         "Content-Type": contentType,
         "x-upsert": "true",
       },
       body: buf,
     });
     if (!up.ok) return "";
-    return supabaseUrl + "/storage/v1/object/public/covers/" + path;
+    return SUPABASE_URL + "/storage/v1/object/public/covers/" + path;
   } catch {
     return "";
   }
 }
 
-async function extractShipinhao(url: string) {
+// ---------- 视频号：官方预览页匿名接口 ----------
+function sphShortId(url: string): string {
+  let m = url.match(/weixin\.qq\.com\/sph\/([A-Za-z0-9_-]+)/i);
+  if (m) return m[1];
+  m = url.match(/finder-preview\/pages\/sph\?id=([A-Za-z0-9_-]+)/i);
+  if (m) return m[1];
+  m = url.match(/[?&]id=([A-Za-z0-9_-]+)/i);
+  return m ? m[1] : "";
+}
+
+async function extractShipinhao(url: string): Promise<Extracted | null> {
   const id = sphShortId(url);
   if (!id) return null;
   const resp = await fetch(SPH_FEED_API, {
@@ -145,18 +149,14 @@ async function extractShipinhao(url: string) {
   const d = await resp.json();
   if (d && d.errCode === 0 && d.data && d.data.feedInfo) {
     const feed = d.data.feedInfo;
-    const rawCover = String(feed.coverUrl || "").trim();
-    // 封面转存到自己的存储，避免临时 token 过期；失败则退回原链接
-    const cover = rawCover ? await persistCoverToStorage(rawCover, id) : "";
-    const caption = String(feed.description || "").trim();
     return {
-      cover: cover || rawCover,
-      title: caption.slice(0, 140),
+      cover: String(feed.coverUrl || "").trim(),
+      title: String(feed.description || "").trim().slice(0, 140),
       stats: {
-        likes: parseNum(feed.likeCountFmt),
-        favorites: parseNum(feed.favCountFmt),
-        comments: parseNum(feed.commentCountFmt),
-        shares: parseNum(feed.forwardCountFmt),
+        likes: toNum(feed.likeCountFmt),
+        favorites: toNum(feed.favCountFmt),
+        comments: toNum(feed.commentCountFmt),
+        shares: toNum(feed.forwardCountFmt),
       },
       source: "shipinhao",
     };
@@ -164,7 +164,241 @@ async function extractShipinhao(url: string) {
   return null;
 }
 
-// —— 兜底：直接解析 HTML（原逻辑） ——
+// ---------- 抖音 ----------
+function isAwemeDetail(o: Record<string, unknown>): boolean {
+  return typeof o["desc"] === "string" && o["statistics"] != null && typeof o["statistics"] === "object";
+}
+
+function getObj(o: Record<string, unknown>, a: string, b: string): Record<string, unknown> {
+  const v = o[a] ?? o[b];
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+}
+function getArr(o: Record<string, unknown>, a: string, b: string): unknown[] {
+  const v = o[a] ?? o[b];
+  return Array.isArray(v) ? v : [];
+}
+function firstUrl(o: Record<string, unknown>, a: string, b: string): string {
+  const u = getArr(o, a, b);
+  return u.length > 0 ? String(u[0]) : "";
+}
+
+function normalizeAweme(a: Record<string, unknown>): Extracted {
+  const stats = getObj(a, "statistics", "stats");
+  const video = getObj(a, "video", "video");
+  const images = getArr(a, "images", "images");
+  let cover = "";
+  for (const k of ["cover", "origin_cover", "dynamic_cover"]) {
+    const c = video[k];
+    if (c && typeof c === "object" && !Array.isArray(c)) {
+      cover = firstUrl(c as Record<string, unknown>, "url_list", "urlList");
+      if (cover) break;
+    }
+  }
+  if (!cover) cover = firstUrl(video, "cover_url_list", "coverUrlList") || firstUrl(video, "origin_cover_url_list", "originCoverUrlList");
+  if (!cover && images.length > 0 && images[0] && typeof images[0] === "object") {
+    cover = firstUrl(images[0] as Record<string, unknown>, "url_list", "urlList");
+  }
+  return {
+    cover: clean(cover),
+    title: String(a["desc"] || "").trim().slice(0, 140),
+    stats: {
+      likes: toNum(stats["digg_count"] ?? stats["diggCount"]),
+      favorites: toNum(stats["collect_count"] ?? stats["collectCount"]),
+      comments: toNum(stats["comment_count"] ?? stats["commentCount"]),
+      shares: toNum(stats["share_count"] ?? stats["shareCount"]),
+    },
+    source: "douyin",
+  };
+}
+
+async function fetchText(url: string, headers?: Record<string, string>, timeout = 20000): Promise<string> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeout);
+  try {
+    const r = await fetch(url, { headers: headers || DEFAULT_HEADERS, redirect: "follow", signal: ctrl.signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return await r.text();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function findAwemeDetail(value: unknown, depth = 0): Record<string, unknown> | null {
+  if (depth > 20 || value == null || typeof value !== "object") return null;
+  if (!Array.isArray(value)) {
+    const o = value as Record<string, unknown>;
+    const aweme = o["aweme"];
+    if (aweme && typeof aweme === "object") {
+      const detail = (aweme as Record<string, unknown>)["detail"];
+      if (detail && typeof detail === "object" && !Array.isArray(detail)) return detail as Record<string, unknown>;
+    }
+    if (typeof o["desc"] === "string" && o["statistics"] && typeof o["statistics"] === "object") return o;
+    if (o["authorInfo"] && o["stats"] && (typeof o["awemeId"] === "string" || typeof o["desc"] === "string")) return o;
+  }
+  for (const child of Array.isArray(value) ? value : Object.values(value)) {
+    const f = findAwemeDetail(child, depth + 1);
+    if (f) return f;
+  }
+  return null;
+}
+
+function extractFlightDetail(html: string): Record<string, unknown> | null {
+  for (const m of html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)) {
+    const src = m[1];
+    if (!src.includes("self.__pace_f.push")) continue;
+    const start = src.indexOf("("), end = src.lastIndexOf(")");
+    if (start < 0 || end <= start) continue;
+    try {
+      const pushed = JSON.parse(src.slice(start + 1, end)) as unknown;
+      const payload = Array.isArray(pushed) ? pushed[1] : null;
+      if (typeof payload !== "string") continue;
+      const i = payload.search(/[\[{]/);
+      if (i < 0) continue;
+      const d = findAwemeDetail(JSON.parse(payload.slice(i)) as unknown);
+      if (d) return d;
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+function extractAwemeFromResponses(value: unknown): Record<string, unknown> | null {
+  if (!Array.isArray(value)) return null;
+  for (const r of value) {
+    if (!r || typeof r !== "object" || Array.isArray(r) || typeof (r as Record<string, unknown>)["body"] !== "string") continue;
+    try {
+      const d = findAwemeDetail(JSON.parse((r as Record<string, unknown>)["body"] as string) as unknown);
+      if (d) return d;
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+// 第三层：Browserless 远程浏览器（可选，需在 Supabase Edge Functions Secrets 配置 BROWSERLESS_API_KEY）
+async function browserlessDouyin(targetUrl: string): Promise<Record<string, unknown> | null> {
+  const key = (Deno.env.get("BROWSERLESS_API_KEY") || "").trim();
+  if (!key) return null;
+  const query = `mutation DouyinFallback {
+    goto(url: ${JSON.stringify(targetUrl)}, waitUntil: firstMeaningfulPaint, timeout: 20000) { status time url }
+    awemeResponses: response(url: ["**/aweme/v1/web/aweme/detail/**"] timeout: 12000 wait: true) { status url body }
+    html { html }
+    bodyText: text(selector: "body") { text }
+  }`;
+  const endpoint = new URL(BROWSERLESS_ENDPOINT);
+  endpoint.searchParams.set("token", key);
+  endpoint.searchParams.set("timeout", String(BROWSERLESS_TIMEOUT_MS));
+  endpoint.searchParams.set("blockAds", "true");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), BROWSERLESS_TIMEOUT_MS);
+  try {
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query }),
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) return null;
+    const root = await resp.json() as Record<string, unknown>;
+    const data = (root["data"] || {}) as Record<string, unknown>;
+    const fromResp = extractAwemeFromResponses(data["awemeResponses"]);
+    if (fromResp) return fromResp;
+    const html = String((data["html"] as Record<string, unknown> | undefined)?.["html"] || "");
+    const bodyText = String((data["bodyText"] as Record<string, unknown> | undefined)?.["text"] || "");
+    if (new TextEncoder().encode(html).byteLength < 200_000 || /验证码|访问频繁|安全验证|验证后继续|异常请求/i.test(bodyText)) return null;
+    return extractFlightDetail(html);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchAwemeDetailById(awemeId: string, shareType: string): Promise<Record<string, unknown> | null> {
+  const params = new URLSearchParams({
+    aweme_id: awemeId, aid: "6383", device_platform: "webapp", channel: "channel_pc_web",
+    pc_client_type: "1", version_code: "290100", version_name: "29.1.0",
+    cookie_enabled: "true", screen_width: "1920", screen_height: "1080",
+    browser_language: "zh-CN", browser_platform: "Win32", browser_name: "Chrome",
+    browser_version: "126.0.0.0", browser_online: "true", engine_name: "Blink",
+    engine_version: "126.0.0.0", os_name: "Windows", os_version: "10",
+    cpu_core_num: "8", device_memory: "8", platform: "PC", downlink: "10",
+    effective_type: "4g", round_trip_time: "50",
+  });
+  const api = "https://www.douyin.com/aweme/v1/web/aweme/detail/?" + params.toString();
+  try {
+    const body = await fetchText(api, {
+      ...DEFAULT_HEADERS,
+      Accept: "application/json,text/plain,*/*",
+      Referer: "https://www.douyin.com/" + shareType + "/" + awemeId,
+    }, 12000);
+    return findFirst(JSON.parse(body) as unknown, isAwemeDetail);
+  } catch { return null; }
+}
+
+async function extractDouyin(rawUrl: string): Promise<Extracted | null> {
+  const resolved = (await fetch(rawUrl, { headers: DEFAULT_HEADERS, redirect: "follow" })).url || rawUrl;
+  const m = resolved.match(/\/(?:video|note|slides)\/(\d+)/) || rawUrl.match(/\/(?:video|note|slides)\/(\d+)/);
+  if (!m) return null;
+  const awemeId = m[1];
+  const shareType = resolved.includes("/note/") ? "note" : resolved.includes("/slides/") ? "slides" : "video";
+  const shareUrl = "https://www.iesdouyin.com/share/" + shareType + "/" + awemeId + "/";
+
+  // 第一层：分享页 _ROUTER_DATA
+  try {
+    const html = await fetchText(shareUrl);
+    const rm = html.match(/_ROUTER_DATA\s*=\s*(\{.*?\})\s*<\/script>/s);
+    if (rm) {
+      const parsed = JSON.parse(rm[1]) as unknown;
+      const d = findFirst(parsed, isAwemeDetail);
+      if (d) return normalizeAweme(d);
+    }
+  } catch { /* next layer */ }
+
+  // 第二层：官方 detail API
+  const official = await fetchAwemeDetailById(awemeId, shareType);
+  if (official) return normalizeAweme(official);
+
+  // 第三层：Browserless（需配置 key）
+  const b = await browserlessDouyin(shareUrl);
+  if (b) {
+    const d = findAwemeDetail(b) || b;
+    return normalizeAweme(d);
+  }
+  return null;
+}
+
+// ---------- 小红书 ----------
+async function extractXiaohongshu(rawUrl: string): Promise<Extracted | null> {
+  const resolved = (await fetch(rawUrl, { headers: DEFAULT_HEADERS, redirect: "follow" })).url || rawUrl;
+  const m = resolved.match(/\/(?:explore|discovery\/item)\/([a-f0-9]{24})/i) || rawUrl.match(/\/([a-f0-9]{24})/i);
+  const noteId = m ? m[1] : "";
+  const html = await fetchText(resolved, { ...DEFAULT_HEADERS, Referer: "https://www.xiaohongshu.com/" });
+  const sm = html.match(/window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*(?:;|<\/script>)/s);
+  if (!sm) return null;
+  const parsed = JSON.parse(sm[1].replace(/undefined/g, "null")) as unknown;
+  const note = findFirst(parsed, (o) =>
+    (typeof o["noteId"] === "string" || typeof o["desc"] === "string" || typeof o["title"] === "string") &&
+    o["interactInfo"] != null && typeof o["interactInfo"] === "object");
+  if (!note) return null;
+  const ii = (note["interactInfo"] || {}) as Record<string, unknown>;
+  const imgs = note["imageList"] as unknown[] | undefined;
+  const first = imgs && imgs.length > 0 && imgs[0] && typeof imgs[0] === "object"
+    ? (imgs[0] as Record<string, unknown>) : {};
+  const cover = String(first["urlDefault"] || first["url"] || "").trim();
+  const title = [note["title"], note["desc"]].filter((x) => typeof x === "string" && x).join(" ").trim();
+  return {
+    cover: clean(cover),
+    title: title.slice(0, 140),
+    stats: {
+      likes: toNum(ii["likedCount"]),
+      favorites: toNum(ii["collectedCount"]),
+      comments: toNum(ii["commentCount"]),
+      shares: toNum(ii["shareCount"]),
+    },
+    source: noteId ? "xiaohongshu" : "xiaohongshu",
+  };
+}
+
+// ---------- 兜底：解析 og:image ----------
 function pickCover(html: string): string {
   const patterns: RegExp[] = [
     /<meta[^>]+property=["']og:image(?::url)?["'][^>]+content=["']([^"']+)["']/i,
@@ -183,42 +417,21 @@ function pickCover(html: string): string {
   return "";
 }
 function pickTitle(html: string): string {
-  const m =
-    html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
+  const m = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
     html.match(/<title[^>]*>([^<]+)<\/title>/i);
   return m ? clean(m[1]).slice(0, 120) : "";
 }
 
-async function fallbackParse(url: string) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 12000);
-  try {
-    const resp = await fetch(url, {
-      redirect: "follow",
-      signal: ctrl.signal,
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "zh-CN,zh;q=0.9",
-      },
-    });
-    const html = (await resp.text()).slice(0, 2_000_000);
-    return {
-      cover: pickCover(html),
-      title: pickTitle(html),
-      stats: { likes: 0, favorites: 0, comments: 0, shares: 0 },
-      source: "fallback",
-    };
-  } finally {
-    clearTimeout(timer);
-  }
+function detectPlatform(url: string): "douyin" | "xiaohongshu" | "shipinhao" | "other" {
+  const u = url.toLowerCase();
+  if (/douyin\.com|iesdouyin\.com/.test(u)) return "douyin";
+  if (/xiaohongshu\.com|xhslink\.com/.test(u)) return "xiaohongshu";
+  if (/weixin\.qq\.com\/sph|channels\.weixin\.qq\.com\/finder-preview/.test(u)) return "shipinhao";
+  return "other";
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") {
-    return new Response("ok", { headers: corsHeaders });
-  }
+  if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   if (req.method !== "POST") return json({ error: "只支持 POST" }, 405);
 
   let url = "";
@@ -230,47 +443,47 @@ Deno.serve(async (req: Request) => {
   }
   if (!/^https?:\/\//i.test(url)) return json({ error: "链接不对" }, 400);
 
-  // 视频号：走官方匿名接口（优先，成功率最高）
-  if (/weixin\.qq\.com\/sph\/|channels\.weixin\.qq\.com\/finder-preview/i.test(url)) {
+  const platform = detectPlatform(url);
+  let result: Extracted | null = null;
+  let attempts = 0;
+
+  // 抖音/小红书偶发网络抖动，最多重试 2 次
+  const maxAttempts = platform === "douyin" || platform === "xiaohongshu" ? 2 : 1;
+  for (let i = 1; i <= maxAttempts; i++) {
+    attempts = i;
     try {
-      const r = await extractShipinhao(url);
-      if (r && (r.cover || r.stats.likes > 0 || r.stats.comments > 0)) {
-        return json({ ...r, attempts: 1 });
-      }
-    } catch {
-      // 落到主路径重试
+      if (platform === "shipinhao") result = await extractShipinhao(url);
+      else if (platform === "douyin") result = await extractDouyin(url);
+      else if (platform === "xiaohongshu") result = await extractXiaohongshu(url);
+      else result = null;
+      if (result && (result.cover || result.stats.likes > 0 || result.title)) break;
+    } catch { /* retry */ }
+    if (i < maxAttempts) await new Promise((r) => setTimeout(r, 1200));
+  }
+
+  if (!result) {
+    try {
+      const html = await fetchText(url, undefined, 12000);
+      result = {
+        cover: pickCover(html),
+        title: pickTitle(html),
+        stats: { likes: 0, favorites: 0, comments: 0, shares: 0 },
+        source: "fallback",
+      };
+    } catch (e) {
+      return json({ cover: "", error: String((e as Error)?.message || e) });
     }
   }
 
-  // 主路径：调用线上提取服务，失败/空数据自动重试
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 45000);
-      const resp = await fetch(SCRAPER_ENDPOINT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url }),
-        signal: ctrl.signal,
-      });
-      clearTimeout(timer);
-      if (resp.ok) {
-        const d = await resp.json();
-        if (isGoodResult(d)) return mapResult(d, attempt);
-      }
-    } catch {
-      // 本次失败，进入下一次重试
-    }
-    if (attempt < MAX_ATTEMPTS) {
-      await new Promise((r) => setTimeout(r, attempt * 1500));
-    }
-  }
-
-  // 全部重试失败，落到兜底
-  try {
-    const r = await fallbackParse(url);
-    return json({ ...r, attempts: MAX_ATTEMPTS });
-  } catch (e) {
-    return json({ cover: "", error: String((e as Error)?.message || e) });
-  }
+  // 统一转存封面到本项目 Storage，避免临时签名过期
+  const seed = platform + "/" + hashStr(url);
+  const permanent = result.cover ? await persistCoverToStorage(result.cover, seed) : "";
+  return json({
+    cover: permanent || result.cover,
+    title: result.title,
+    stats: result.stats,
+    source: result.source,
+    attempts,
+    persisted: Boolean(permanent),
+  });
 });
