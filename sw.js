@@ -1,6 +1,7 @@
 /* 素材库 Service Worker
-   策略：只缓存本站静态资源；Supabase 的登录/数据请求一律走网络，保证实时。 */
-const CACHE = 'sucaiku-static-v4';
+   策略：只缓存本站静态资源；Supabase 的登录/数据请求一律走网络，保证实时。
+   静态资源采用网络优先，部署新功能后刷新一次即可生效；离线时回退缓存。 */
+const CACHE = 'sucaiku-static-v5';
 const BASE = self.location.pathname.replace(/sw\.js$/, '');
 const ASSETS = [
   BASE,
@@ -39,19 +40,16 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return;
   if (url.origin !== self.location.origin) return;
 
-  // 静态资源：先返回缓存，同时后台更新（stale-while-revalidate）
+  // 静态资源：网络优先，离线回退缓存
   e.respondWith(
-    caches.match(req).then((cached) => {
-      const network = fetch(req)
-        .then((res) => {
-          if (res && res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE).then((c) => c.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || network;
-    })
+    fetch(req)
+      .then((res) => {
+        if (res && res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put(req, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(req))
   );
 });
