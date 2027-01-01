@@ -786,8 +786,24 @@
           "<span>↗ 分享 " + fmtNum(m.shares_count) + "</span>" +
         "</div>" +
         '<div class="lab-material-link">' + esc(m.link) + "</div>" +
-        (copy ? '<div class="lab-material-copy">原文案：' + esc(copy.length > 120 ? copy.slice(0, 120) + "…" : copy) + "</div>" : "") +
       "</div>";
+    var details = $("lab-copy-details");
+    if (details) {
+      if (copy) {
+        details.classList.remove("hidden");
+        $("lab-copy-summary").textContent = "查看完整原文案（" + copy.length + " 字）";
+        $("lab-full-copy").textContent = copy;
+      } else {
+        details.classList.add("hidden");
+        $("lab-full-copy").textContent = "";
+      }
+    }
+    var statusEl = $("lab-copy-status");
+    if (statusEl && labMaterial === m) {
+      statusEl.textContent = copy
+        ? "原文案已完整提取（" + copy.length + " 字），将自动带入拆解 Prompt。"
+        : "原文案正在自动提取，无需手动粘贴。";
+    }
   }
 
   var labCopyBusy = false;
@@ -814,7 +830,6 @@
             statusEl.textContent = "原文案已提取，但回填素材库失败：" + r.error.message;
           }
         });
-        if (statusEl && labMaterial === m) statusEl.textContent = "原文案已自动提取并保存到素材库。";
         if (labMaterial === m) renderLabMaterial(m);
         return copy;
       }
@@ -837,9 +852,6 @@
     $("lab-status").textContent = "";
     $("lab-result").classList.add("hidden");
     $("lab-result").innerHTML = "";
-    $("lab-copy-status").textContent = (m.copy_text || "").trim()
-      ? "原文案已就绪，将自动带入拆解 Prompt。"
-      : "原文案会自动从链接提取并保存到素材库，无需手动粘贴。";
     $("lab-fix-copy").classList.add("hidden");
     renderLabMaterial(m);
     openModal("ai-lab-modal");
