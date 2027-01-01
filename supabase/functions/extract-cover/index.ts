@@ -41,6 +41,30 @@ function cleanCopy(v: unknown): string {
   return String(v ?? "").trim().slice(0, 3000);
 }
 
+// 优先用抖音官方 AI 章节要点（chapterInfo）拼出完整内容摘要，其次退回视频简介 desc
+function buildDouyinCopy(a: Record<string, unknown>): string {
+  const ch = (a["chapterInfo"] && typeof a["chapterInfo"] === "object"
+    ? a["chapterInfo"] : {}) as Record<string, unknown>;
+  const parts: string[] = [];
+  const abstract = cleanCopy(ch["chapterAbstract"]);
+  if (abstract) parts.push(abstract);
+  const list = Array.isArray(ch["list"]) ? ch["list"] : [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    const desc = String(o["desc"] || "").trim();
+    const detail = String(o["detail"] || "").trim();
+    if (detail) parts.push((desc ? "【" + desc + "】" : "") + detail);
+    else if (desc) parts.push(desc);
+  }
+  const desc = cleanCopy(a["desc"]);
+  if (parts.length) {
+    const text = parts.join("\n").slice(0, 2600);
+    return desc ? text + "\n\n视频简介：" + desc : text;
+  }
+  return desc;
+}
+
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -231,7 +255,7 @@ function normalizeAweme(a: Record<string, unknown>): Extracted {
     cover: clean(cover),
     coverCandidates: candidates,
     title: String(a["desc"] || "").trim().slice(0, 140),
-    copy_text: cleanCopy(a["desc"]),
+    copy_text: buildDouyinCopy(a),
     stats: {
       likes: toNum(stats["digg_count"] ?? stats["diggCount"]),
       favorites: toNum(stats["collect_count"] ?? stats["collectCount"]),
@@ -346,6 +370,7 @@ async function browserlessDouyin(targetUrl: string): Promise<Record<string, unkn
 async function fetchAwemeDetailById(awemeId: string, shareType: string): Promise<Record<string, unknown> | null> {
   const params = new URLSearchParams({
     aweme_id: awemeId, aid: "6383", device_platform: "webapp", channel: "channel_pc_web",
+    request_source: "600", origin_type: "video_page",
     pc_client_type: "1", version_code: "290100", version_name: "29.1.0",
     cookie_enabled: "true", screen_width: "1920", screen_height: "1080",
     browser_language: "zh-CN", browser_platform: "Win32", browser_name: "Chrome",
@@ -373,20 +398,27 @@ async function extractDouyin(rawUrl: string): Promise<Extracted | null> {
   const shareType = resolved.includes("/note/") ? "note" : resolved.includes("/slides/") ? "slides" : "video";
   const shareUrl = "https://www.iesdouyin.com/share/" + shareType + "/" + awemeId + "/";
 
+  const hasChapter = (d: Record<string, unknown> | null) => {
+    const ch = d && d["chapterInfo"];
+    return Boolean(ch && typeof ch === "object" && Array.isArray((ch as Record<string, unknown>)["list"]));
+  };
+
   // 第一层：分享页 _ROUTER_DATA
+  let shared: Record<string, unknown> | null = null;
   try {
     const html = await fetchText(shareUrl);
     const rm = html.match(/_ROUTER_DATA\s*=\s*(\{.*?\})\s*<\/script>/s);
     if (rm) {
       const parsed = JSON.parse(rm[1]) as unknown;
-      const d = findFirst(parsed, isAwemeDetail);
-      if (d) return normalizeAweme(d);
+      shared = findFirst(parsed, isAwemeDetail);
+      if (hasChapter(shared)) return normalizeAweme(shared!);
     }
   } catch { /* next layer */ }
 
-  // 第二层：官方 detail API
+  // 第二层：官方 detail API（含 chapterInfo 章节要点）
   const official = await fetchAwemeDetailById(awemeId, shareType);
   if (official) return normalizeAweme(official);
+  if (shared) return normalizeAweme(shared);
 
   // 第三层：Browserless（需配置 key）
   const b = await browserlessDouyin(shareUrl);
