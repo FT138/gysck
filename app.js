@@ -485,6 +485,10 @@
         if (data && data.title && !$("f-title").value.trim()) {
           $("f-title").value = data.title;
         }
+        if (data && data.copy_text && (!$("f-copy").value.trim() || manual)) {
+          $("f-copy").value = data.copy_text;
+          got.push("文案");
+        }
         hint.textContent = got.length
           ? "已自动提取：" + got.join("、") + "。"
           : "这条没提取到封面和数据（小红书/视频号经常拿不到），可以手动填，或者先空着。";
@@ -662,8 +666,8 @@
     document.body.removeChild(ta);
   }
 
-  function buildLabPrompt(m, extraCopy) {
-    var copy = (extraCopy || "").trim() || (m.copy_text || "").trim() || "（暂无原文案，请对照原视频补充）";
+  function buildLabPrompt(m, copyOverride) {
+    var copy = (copyOverride || "").trim() || (m.copy_text || "").trim() || "（暂无原文案，请对照原视频补充）";
     return [
       "你是一名深耕抖音和视频号的短视频爆款拆解专家。请严格按以下 JSON 格式拆解我提供的对标素材，并给出 2 套可直接开拍的仿写方案（注意规避投资、保本、招商、加V等平台敏感词）：",
       "{",
@@ -768,15 +772,8 @@
     });
   }
 
-  function openAiLab(m) {
-    if (!hasLabAccess() || !isLabPlatform(m)) return;
-    labMaterial = m;
-    labRecord = null;
-    $("lab-extra-copy").value = "";
-    $("lab-json-input").value = "";
-    $("lab-status").textContent = "";
-    $("lab-result").classList.add("hidden");
-    $("lab-result").innerHTML = "";
+  function renderLabMaterial(m) {
+    var copy = (m.copy_text || "").trim();
     $("lab-material").innerHTML =
       (m.cover_url ? '<img src="' + esc(m.cover_url) + '" alt="">' : "") +
       '<div class="lab-material-info">' +
@@ -789,9 +786,65 @@
           "<span>↗ 分享 " + fmtNum(m.shares_count) + "</span>" +
         "</div>" +
         '<div class="lab-material-link">' + esc(m.link) + "</div>" +
+        (copy ? '<div class="lab-material-copy">原文案：' + esc(copy.length > 120 ? copy.slice(0, 120) + "…" : copy) + "</div>" : "") +
       "</div>";
+  }
+
+  var labCopyBusy = false;
+  function ensureLabCopy(m, force) {
+    if (!m || !isLabPlatform(m)) return Promise.resolve("");
+    if (!force && (m.copy_text || "").trim()) return Promise.resolve(m.copy_text);
+    if (!/^https?:\/\//i.test(m.link || "")) return Promise.resolve("");
+    if (labCopyBusy) return Promise.resolve("");
+    labCopyBusy = true;
+    var statusEl = $("lab-copy-status");
+    var fixBtn = $("lab-fix-copy");
+    if (fixBtn) fixBtn.classList.add("hidden");
+    if (statusEl) statusEl.textContent = "正在自动提取原文案…";
+    return sb.functions.invoke("extract-cover", { body: { url: m.link } }).then(function (res) {
+      labCopyBusy = false;
+      var d = res && res.data;
+      var copy = String((d && (d.copy_text || d.title)) || "").trim();
+      if (copy) {
+        m.copy_text = copy;
+        var inList = materials.filter(function (x) { return x.id === m.id; })[0];
+        if (inList) inList.copy_text = copy;
+        sb.from("materials").update({ copy_text: copy }).eq("id", m.id).then(function (r) {
+          if (r && r.error && statusEl && labMaterial === m) {
+            statusEl.textContent = "原文案已提取，但回填素材库失败：" + r.error.message;
+          }
+        });
+        if (statusEl && labMaterial === m) statusEl.textContent = "原文案已自动提取并保存到素材库。";
+        if (labMaterial === m) renderLabMaterial(m);
+        return copy;
+      }
+      if (statusEl && labMaterial === m) statusEl.textContent = "这条暂时没提取到原文案，可点「去重新提取」重试。";
+      if (fixBtn && labMaterial === m) fixBtn.classList.remove("hidden");
+      return "";
+    }).catch(function () {
+      labCopyBusy = false;
+      if (statusEl && labMaterial === m) statusEl.textContent = "原文案提取失败，可点「去重新提取」重试。";
+      if (fixBtn && labMaterial === m) fixBtn.classList.remove("hidden");
+      return "";
+    });
+  }
+
+  function openAiLab(m) {
+    if (!hasLabAccess() || !isLabPlatform(m)) return;
+    labMaterial = m;
+    labRecord = null;
+    $("lab-json-input").value = "";
+    $("lab-status").textContent = "";
+    $("lab-result").classList.add("hidden");
+    $("lab-result").innerHTML = "";
+    $("lab-copy-status").textContent = (m.copy_text || "").trim()
+      ? "原文案已就绪，将自动带入拆解 Prompt。"
+      : "原文案会自动从链接提取并保存到素材库，无需手动粘贴。";
+    $("lab-fix-copy").classList.add("hidden");
+    renderLabMaterial(m);
     openModal("ai-lab-modal");
     loadLabRecord(m, true);
+    if (!(m.copy_text || "").trim()) ensureLabCopy(m);
   }
 
   function loadLabRecord(m, silent) {
@@ -1057,7 +1110,17 @@
     $("picker-search").addEventListener("input", function (e) { renderAiPicker(e.target.value); });
     $("lab-copy-prompt").addEventListener("click", function () {
       if (!labMaterial) return;
-      copyText(buildLabPrompt(labMaterial, $("lab-extra-copy").value), "拆解 Prompt 已复制，发给大模型即可");
+      ensureLabCopy(labMaterial).then(function (copy) {
+        copyText(buildLabPrompt(labMaterial, copy), "拆解 Prompt 已复制，发给大模型即可");
+      });
+    });
+    $("lab-fix-copy").addEventListener("click", function () {
+      if (!labMaterial) return;
+      var m = labMaterial;
+      closeModal("ai-lab-modal");
+      openEdit(m);
+      tryExtractCover(m.link, true);
+      toast("已打开素材编辑并重新提取，保存后重新进入拆解台");
     });
     $("lab-auto").addEventListener("click", autoBreakdownPlaceholder);
     $("lab-parse-save").addEventListener("click", saveLabFromJson);

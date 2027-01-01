@@ -213,12 +213,12 @@
     <div id="lab-material" class="lab-material"></div>
 
     <div class="lab-block">
-      <label for="lab-extra-copy">原文案补充（仅用于生成 Prompt，不写入素材库）</label>
-      <textarea id="lab-extra-copy" rows="3" placeholder="若这条素材还没有原文案，把从抖音/视频号复制的文案贴在这里，复制 Prompt 时会自动带上"></textarea>
-      <div class="lab-btn-row">
+      <div class="lab-btn-row" style="margin-top:0">
         <button id="lab-copy-prompt" class="btn btn-primary" type="button">一键复制拆解 Prompt</button>
         <button id="lab-auto" class="btn btn-ghost" type="button" title="预留接口：后续接入 Supabase Edge Function 后启用">全自动拆解（待接入）</button>
+        <button id="lab-fix-copy" class="btn btn-ghost hidden" type="button">去重新提取文案</button>
       </div>
+      <p id="lab-copy-status" class="hint-text">原文案会自动从链接提取并保存到素材库，无需手动粘贴。</p>
       <p class="hint-text">复制 Prompt → 发给大模型 → 把返回的 JSON 粘贴到下方保存。</p>
     </div>
 

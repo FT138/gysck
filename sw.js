@@ -1,7 +1,7 @@
 /* 素材库 Service Worker
    策略：只缓存本站静态资源；Supabase 的登录/数据请求一律走网络，保证实时。
    静态资源采用网络优先，部署新功能后刷新一次即可生效；离线时回退缓存。 */
-const CACHE = 'sucaiku-static-v5';
+const CACHE = 'sucaiku-static-v6';
 const BASE = self.location.pathname.replace(/sw\.js$/, '');
 const ASSETS = [
   BASE,

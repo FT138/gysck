@@ -35,7 +35,11 @@ const BROWSERLESS_ENDPOINT = "https://production-ams.browserless.io/chromium/bql
 const BROWSERLESS_TIMEOUT_MS = 40_000;
 
 type Stats = { likes: number; favorites: number; comments: number; shares: number };
-type Extracted = { cover: string; coverCandidates?: string[]; title: string; stats: Stats; source: string };
+type Extracted = { cover: string; coverCandidates?: string[]; title: string; copy_text?: string; stats: Stats; source: string };
+
+function cleanCopy(v: unknown): string {
+  return String(v ?? "").trim().slice(0, 3000);
+}
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -165,6 +169,7 @@ async function extractShipinhao(url: string): Promise<Extracted | null> {
     return {
       cover: String(feed.coverUrl || "").trim(),
       title: String(feed.description || "").trim().slice(0, 140),
+      copy_text: cleanCopy(feed.description),
       stats: {
         likes: toNum(feed.likeCountFmt),
         favorites: toNum(feed.favCountFmt),
@@ -226,6 +231,7 @@ function normalizeAweme(a: Record<string, unknown>): Extracted {
     cover: clean(cover),
     coverCandidates: candidates,
     title: String(a["desc"] || "").trim().slice(0, 140),
+    copy_text: cleanCopy(a["desc"]),
     stats: {
       likes: toNum(stats["digg_count"] ?? stats["diggCount"]),
       favorites: toNum(stats["collect_count"] ?? stats["collectCount"]),
@@ -413,6 +419,7 @@ async function extractXiaohongshu(rawUrl: string): Promise<Extracted | null> {
   return {
     cover: clean(cover),
     title: title.slice(0, 140),
+    copy_text: cleanCopy(title),
     stats: {
       likes: toNum(ii["likedCount"]),
       favorites: toNum(ii["collectedCount"]),
@@ -492,6 +499,7 @@ Deno.serve(async (req: Request) => {
       result = {
         cover: pickCover(html),
         title: pickTitle(html),
+        copy_text: cleanCopy(pickTitle(html)),
         stats: { likes: 0, favorites: 0, comments: 0, shares: 0 },
         source: "fallback",
       };
@@ -508,6 +516,7 @@ Deno.serve(async (req: Request) => {
   return json({
     cover: permanent || result.cover,
     title: result.title,
+    copy_text: result.copy_text || cleanCopy(result.title),
     stats: result.stats,
     source: result.source,
     attempts,

@@ -256,6 +256,7 @@ main { max-width: 1280px; margin: 0 auto; padding: 16px 20px 60px; width: 100%; 
 .lab-material-title { font-weight: 600; font-size: 15px; line-height: 1.4; word-break: break-word; }
 .lab-material-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; font-size: 13px; color: #4b5563; }
 .lab-material-link { margin-top: 6px; font-size: 12px; color: #2563eb; word-break: break-all; }
+.lab-material-copy { margin-top: 6px; font-size: 12px; color: #4b5563; line-height: 1.5; word-break: break-word; }
 .lab-block {
   border: 1px solid #e5e8ef; border-radius: 12px;
   padding: 14px 16px; margin-bottom: 14px; background: #fff;
