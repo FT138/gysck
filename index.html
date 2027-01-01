@@ -16,7 +16,7 @@
 <link rel="icon" type="image/png" sizes="96x96" href="favicon-96.png">
 <link rel="shortcut icon" href="favicon.ico">
 
-<link rel="stylesheet" href="style.css?v=7">
+<link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
 
@@ -259,18 +259,18 @@
 
 <div id="toast" class="toast hidden"></div>
 
-<script src="supabase.js?v=7"></script>
-<script src="config.js?v=7"></script>
+<script src="supabase.js?v=8"></script>
+<script src="config.js?v=8"></script>
 <script src="vendor/xlsx.full.min.js"></script>
-<script src="app.js?v=7"></script>
+<script src="app.js?v=8"></script>
 <script>
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', function () {
     navigator.serviceWorker.register('./sw.js').then(function (reg) {
       try { reg.update(); } catch (e) {}
       navigator.serviceWorker.addEventListener('controllerchange', function () {
-        if (sessionStorage.getItem('sucaiku_sw_v7') !== '1') {
-          sessionStorage.setItem('sucaiku_sw_v7', '1');
+        if (sessionStorage.getItem('sucaiku_sw_v8') !== '1') {
+          sessionStorage.setItem('sucaiku_sw_v8', '1');
           location.reload();
         }
       });
