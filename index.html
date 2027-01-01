@@ -62,6 +62,7 @@
       <span id="stat-total" class="stat-chip"></span>
     </div>
     <div class="topbar-right">
+      <button id="btn-ai-lab" class="btn btn-ghost hidden" type="button">爆款拆解 &amp; 仿写</button>
       <button id="btn-admin" class="btn btn-ghost hidden" type="button">成员管理</button>
       <span id="user-chip" class="user-chip"></span>
       <button id="btn-logout" class="btn btn-ghost" type="button">退出</button>
@@ -181,9 +182,60 @@
     </div>
     <div id="d-body"></div>
     <div class="modal-actions">
+      <button id="d-ai-lab" class="btn btn-ghost hidden" type="button">爆款拆解 &amp; 仿写</button>
       <button id="d-delete" class="btn btn-danger hidden" type="button">删除</button>
       <button id="d-edit" class="btn btn-ghost hidden" type="button">编辑</button>
       <a id="d-open" class="btn btn-primary" href="#" target="_blank" rel="noopener">打开原链接</a>
+    </div>
+  </div>
+</div>
+
+<!-- 爆款拆解 & 仿写：素材选择器（顶部入口） -->
+<div id="picker-modal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>爆款拆解 &amp; 仿写 · 选择素材</h2>
+      <button class="icon-btn" data-close="picker-modal" type="button">✕</button>
+    </div>
+    <p class="hint-text">仅显示抖音 / 视频号素材，点一条进入拆解台。</p>
+    <input id="picker-search" type="search" placeholder="搜标题、链接…" style="margin-top:12px">
+    <div id="picker-list" class="picker-list"></div>
+  </div>
+</div>
+
+<!-- 爆款拆解 & 仿写台 -->
+<div id="ai-lab-modal" class="modal hidden">
+  <div class="modal-card lab-card">
+    <div class="modal-head">
+      <h2>爆款拆解 &amp; 仿写台</h2>
+      <button class="icon-btn" data-close="ai-lab-modal" type="button">✕</button>
+    </div>
+    <div id="lab-material" class="lab-material"></div>
+
+    <div class="lab-block">
+      <label for="lab-extra-copy">原文案补充（仅用于生成 Prompt，不写入素材库）</label>
+      <textarea id="lab-extra-copy" rows="3" placeholder="若这条素材还没有原文案，把从抖音/视频号复制的文案贴在这里，复制 Prompt 时会自动带上"></textarea>
+      <div class="lab-btn-row">
+        <button id="lab-copy-prompt" class="btn btn-primary" type="button">一键复制拆解 Prompt</button>
+        <button id="lab-auto" class="btn btn-ghost" type="button" title="预留接口：后续接入 Supabase Edge Function 后启用">全自动拆解（待接入）</button>
+      </div>
+      <p class="hint-text">复制 Prompt → 发给大模型 → 把返回的 JSON 粘贴到下方保存。</p>
+    </div>
+
+    <div class="lab-block">
+      <label for="lab-json-input">粘贴 AI 返回的 JSON</label>
+      <textarea id="lab-json-input" rows="6" placeholder='{ "platform": "抖音", "topic_check": {...}, "rewrite_plans": [...] }'></textarea>
+      <div class="lab-btn-row">
+        <button id="lab-parse-save" class="btn btn-primary" type="button">解析并保存到拆解台</button>
+        <button id="lab-reload" class="btn btn-ghost" type="button">读取已保存记录</button>
+      </div>
+      <p id="lab-status" class="hint-text"></p>
+    </div>
+
+    <div id="lab-result" class="lab-result hidden"></div>
+
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-close="ai-lab-modal" type="button">关闭</button>
     </div>
   </div>
 </div>

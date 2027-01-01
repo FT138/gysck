@@ -16,6 +16,8 @@
   var editingId = null; // 正在编辑的素材 id，null 表示新增
   var detailId = null;  // 正在查看详情的素材 id
   var authMode = "login";
+  var labMaterial = null; // 拆解台当前素材
+  var labRecord = null;   // 拆解台当前已保存记录
 
   function $(id) { return document.getElementById(id); }
   function esc(s) {
@@ -107,12 +109,20 @@
     });
   }
 
+  function hasLabAccess() {
+    return Boolean(myProfile && (myProfile.role === "admin" || myProfile.can_use_ai_lab === true));
+  }
+  function isLabPlatform(m) {
+    return Boolean(m && (m.platform === "douyin" || m.platform === "shipinhao"));
+  }
+
   function enterApp() {
     show("app-view");
     var roleBadge = '<span class="role-badge' + (myProfile.role === "member" ? " member" : "") + '">' +
       ROLES[myProfile.role] + "</span>";
     $("user-chip").innerHTML = '<span class="user-email">' + esc(myProfile.email) + "</span>" + roleBadge;
     $("btn-admin").classList.toggle("hidden", myProfile.role !== "admin");
+    $("btn-ai-lab").classList.toggle("hidden", !hasLabAccess());
     loadAll();
   }
 
@@ -120,7 +130,7 @@
     $("loading").classList.remove("hidden");
     Promise.all([
       sb.from("materials").select("*").order("created_at", { ascending: false }).limit(2000),
-      sb.from("profiles").select("id,email,display_name,role")
+      sb.from("profiles").select("*")
     ]).then(function (results) {
       $("loading").classList.add("hidden");
       var mRes = results[0], pRes = results[1];
@@ -320,6 +330,7 @@
     $("d-open").href = m.link;
     $("d-edit").classList.toggle("hidden", !canModify(m));
     $("d-delete").classList.toggle("hidden", !canModify(m));
+    $("d-ai-lab").classList.toggle("hidden", !hasLabAccess() || !isLabPlatform(m));
     var copyBtn = $("d-copy-btn");
     if (copyBtn) {
       copyBtn.addEventListener("click", function () {
@@ -581,10 +592,14 @@
             actions += '<button class="btn btn-primary btn-sm" data-act="member" data-id="' + p.id + '">通过</button>';
           }
           if (p.role === "member") {
+            actions += '<button class="btn btn-ghost btn-sm" data-act="lab" data-id="' + p.id +
+              '" data-on="' + (p.can_use_ai_lab ? "1" : "0") + '">拆解台：' +
+              (p.can_use_ai_lab ? "✅ 已开通" : "⚪ 未开通") + "</button>";
             actions += '<button class="btn btn-ghost btn-sm" data-act="pending" data-id="' + p.id + '">停用</button>';
             actions += '<button class="btn btn-ghost btn-sm" data-act="admin" data-id="' + p.id + '">设为管理员</button>';
           }
           if (p.role === "admin") {
+            actions += '<span class="hint-text">拆解台：✅ 已开通（管理员）</span>';
             actions += '<button class="btn btn-ghost btn-sm" data-act="member" data-id="' + p.id + '">降为成员</button>';
           }
         } else {
@@ -599,7 +614,11 @@
       $("member-list").innerHTML = rows || '<p class="hint-text">暂无成员</p>';
       Array.prototype.forEach.call(document.querySelectorAll("#member-list [data-act]"), function (btn) {
         btn.addEventListener("click", function () {
-          changeRole(btn.getAttribute("data-id"), btn.getAttribute("data-act"));
+          if (btn.getAttribute("data-act") === "lab") {
+            changeLab(btn.getAttribute("data-id"), btn.getAttribute("data-on") === "1");
+          } else {
+            changeRole(btn.getAttribute("data-id"), btn.getAttribute("data-act"));
+          }
         });
       });
     });
@@ -612,6 +631,326 @@
       openAdmin();
       loadAll();
     });
+  }
+
+  function changeLab(id, current) {
+    sb.from("profiles").update({ can_use_ai_lab: !current }).eq("id", id).then(function (res) {
+      if (res.error) { toast("操作失败：" + res.error.message); return; }
+      toast(!current ? "已为该成员开通拆解台权限" : "已关闭该成员拆解台权限");
+      openAdmin();
+      loadAll();
+    });
+  }
+
+  // ---------- 爆款拆解 & 仿写台 ----------
+  function copyText(text, okMsg) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { toast(okMsg); })
+        .catch(function () { fallbackCopy(text, okMsg); });
+    } else {
+      fallbackCopy(text, okMsg);
+    }
+  }
+  function fallbackCopy(text, okMsg) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); toast(okMsg); } catch (e) { toast("复制失败，请手动选中复制"); }
+    document.body.removeChild(ta);
+  }
+
+  function buildLabPrompt(m, extraCopy) {
+    var copy = (extraCopy || "").trim() || (m.copy_text || "").trim() || "（暂无原文案，请对照原视频补充）";
+    return [
+      "你是一名深耕抖音和视频号的短视频爆款拆解专家。请严格按以下 JSON 格式拆解我提供的对标素材，并给出 2 套可直接开拍的仿写方案（注意规避投资、保本、招商、加V等平台敏感词）：",
+      "{",
+      '  "platform": "抖音或视频号",',
+      '  "topic_check": {',
+      '    "is_high_frequency": "是否命中高频痛点或信息差",',
+      '    "target_audience": "目标人群",',
+      '    "expected_result": "结果预期",',
+      '    "is_series": "能否做成系列"',
+      "  },",
+      '  "title_cover_analysis": {',
+      '    "emotion_type": "痛点|好奇|利益|身份|权威背书",',
+      '    "cover_core_word": "封面大字或核心词",',
+      '    "info_density": "低|中|高",',
+      '    "platform_tip": "抖音重完播钩子/视频号重社交转发价值"',
+      "  },",
+      '  "hook_3s": {',
+      '    "type": "反常识|数据对比|直戳痛点|提问悬念|身份点名",',
+      '    "original_line": "前3秒原话提取"',
+      "  },",
+      '  "script_structure": {',
+      '    "hook": "前3秒留人",',
+      '    "pain_point": "痛点放大/背景铺垫",',
+      '    "core_value": "核心干货/案例拆解",',
+      '    "cta": "互动/私信/进圈引导"',
+      "  },",
+      '  "interaction_compliance": {',
+      '    "trigger": "评论/转发触发点",',
+      '    "risk_words": "发现的高敏词（无则填无）",',
+      '    "safe_replacement": "安全替换建议"',
+      "  },",
+      '  "rewrite_plans": [',
+      "    {",
+      '      "title": "仿写标题1",',
+      '      "cover_text": "封面大字（≤10字）",',
+      '      "hook_3s_script": "黄金前3秒口播（直接开拍）",',
+      '      "ending_cta": "结尾互动/进群引导话术"',
+      "    },",
+      "    {",
+      '      "title": "仿写标题2",',
+      '      "cover_text": "封面大字（≤10字）",',
+      '      "hook_3s_script": "黄金前3秒口播（直接开拍）",',
+      '      "ending_cta": "结尾互动/进群引导话术"',
+      "    }",
+      "  ]",
+      "}",
+      "以下是待拆解素材：",
+      "- 平台：" + (PLATFORMS[m.platform] || m.platform),
+      "- 标题：" + (m.title || ""),
+      "- 原文案：" + copy,
+      "- 数据：点赞 " + (m.likes || 0) + " / 收藏 " + (m.favorites || 0) +
+        " / 评论 " + (m.comments_count || 0) + " / 分享 " + (m.shares_count || 0)
+    ].join("\n");
+  }
+
+  function parseAiJson(text) {
+    var s = String(text || "").trim();
+    if (!s) throw new Error("请先粘贴 AI 返回的 JSON");
+    // 去掉 ```json ... ``` 代码块包裹
+    s = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+    var start = s.indexOf("{");
+    var end = s.lastIndexOf("}");
+    if (start === -1 || end === -1 || end <= start) throw new Error("没找到 JSON 对象，请检查粘贴内容");
+    var obj;
+    try { obj = JSON.parse(s.slice(start, end + 1)); }
+    catch (e) { throw new Error("JSON 格式有误：" + e.message); }
+    if (!obj || typeof obj !== "object") throw new Error("JSON 内容不是对象");
+    return obj;
+  }
+
+  // 后续接入 Supabase Edge Function 全自动拆解时的统一入口（当前仅占位，不泄露任何 API Key）
+  function autoBreakdownPlaceholder() {
+    toast("全自动拆解尚未接入；请先使用「一键复制拆解 Prompt」手动闭环");
+  }
+
+  var labRecords = {}; // material_id -> 已保存记录（用于选择器标记）
+  function openAiPicker() {
+    if (!hasLabAccess()) return;
+    openModal("picker-modal");
+    renderAiPicker("");
+  }
+  function renderAiPicker(kw) {
+    var q = String(kw || "").toLowerCase();
+    var list = materials.filter(isLabPlatform).filter(function (m) {
+      return !q || (m.title || "").toLowerCase().indexOf(q) !== -1 ||
+        (m.link || "").toLowerCase().indexOf(q) !== -1;
+    });
+    $("picker-list").innerHTML = list.map(function (m) {
+      return '<div class="picker-item" data-id="' + m.id + '">' +
+        (m.cover_url ? '<img src="' + esc(m.cover_url) + '" alt="">' : "") +
+        '<div class="picker-item-title">' + esc(m.title || "（无标题）") +
+        '<div class="picker-item-sub">' + (PLATFORMS[m.platform] || m.platform) +
+        " · ❤ " + fmtNum(m.likes) + " · ⭐ " + fmtNum(m.favorites) + "</div></div>" +
+        '<span class="lab-flag">' + (labRecords[m.id] ? "已有拆解" : "未拆解") + "</span>" +
+        "</div>";
+    }).join("") || '<p class="hint-text">没有抖音 / 视频号素材</p>';
+    Array.prototype.forEach.call(document.querySelectorAll("#picker-list .picker-item"), function (el) {
+      el.addEventListener("click", function () {
+        var m = materials.filter(function (x) { return x.id === Number(el.getAttribute("data-id")); })[0];
+        if (m) { closeModal("picker-modal"); openAiLab(m); }
+      });
+    });
+  }
+
+  function openAiLab(m) {
+    if (!hasLabAccess() || !isLabPlatform(m)) return;
+    labMaterial = m;
+    labRecord = null;
+    $("lab-extra-copy").value = "";
+    $("lab-json-input").value = "";
+    $("lab-status").textContent = "";
+    $("lab-result").classList.add("hidden");
+    $("lab-result").innerHTML = "";
+    $("lab-material").innerHTML =
+      (m.cover_url ? '<img src="' + esc(m.cover_url) + '" alt="">' : "") +
+      '<div class="lab-material-info">' +
+        '<div class="lab-material-title">' + esc(m.title || "（无标题）") + "</div>" +
+        '<div class="lab-material-meta">' +
+          "<span>平台：" + (PLATFORMS[m.platform] || m.platform) + "</span>" +
+          "<span>❤ 点赞 " + fmtNum(m.likes) + "</span>" +
+          "<span>⭐ 收藏 " + fmtNum(m.favorites) + "</span>" +
+          "<span>💬 评论 " + fmtNum(m.comments_count) + "</span>" +
+          "<span>↗ 分享 " + fmtNum(m.shares_count) + "</span>" +
+        "</div>" +
+        '<div class="lab-material-link">' + esc(m.link) + "</div>" +
+      "</div>";
+    openModal("ai-lab-modal");
+    loadLabRecord(m, true);
+  }
+
+  function loadLabRecord(m, silent) {
+    if (!m) return;
+    sb.from("ai_breakdowns").select("*").eq("material_id", m.id).maybeSingle().then(function (res) {
+      if (res.error) {
+        if (!silent) $("lab-status").textContent = "读取失败：" + res.error.message;
+        return;
+      }
+      labRecord = res.data || null;
+      labRecords[m.id] = labRecord;
+      if (labRecord) {
+        renderLabResult(labRecord);
+        if (!silent) $("lab-status").textContent = "已读取该素材的历史拆解记录";
+      } else {
+        $("lab-result").classList.add("hidden");
+        $("lab-result").innerHTML = "";
+        if (!silent) $("lab-status").textContent = "该素材还没有保存过拆解记录";
+      }
+    });
+  }
+
+  function kvHtml(k, v) {
+    var text = typeof v === "object" && v !== null ? JSON.stringify(v) : String(v == null ? "" : v);
+    return '<div class="lab-item"><div class="lab-item-k">' + esc(k) + '</div><div class="lab-item-v">' + esc(text) + "</div></div>";
+  }
+  function groupHtml(title, obj, pairs) {
+    return '<div class="lab-section-title">' + esc(title) + '</div><div class="lab-grid">' +
+      pairs.map(function (p) { return kvHtml(p[0], obj && obj[p[1]]); }).join("") + "</div>";
+  }
+  function planFields(prefix, plan) {
+    return [
+      ["标题", "title", 1],
+      ["封面大字（≤10字）", "cover_text", 1],
+      ["黄金前 3 秒口播", "hook_3s_script", 3],
+      ["结尾互动/进群引导", "ending_cta", 2]
+    ].map(function (f) {
+      return '<label>' + esc(f[0]) + '<textarea class="lab-plan-field" data-field="' + f[1] +
+        '" rows="' + f[2] + '">' + esc((plan && plan[f[1]]) || "") + "</textarea></label>";
+    }).join("");
+  }
+
+  function renderLabResult(rec) {
+    var plans = Array.isArray(rec.rewrite_plans) ? rec.rewrite_plans : [];
+    var html = '<div class="lab-section-title">拆解结果</div>';
+    html += groupHtml("① 选题自检", rec.topic_check, [
+      ["高频痛点 / 信息差", "is_high_frequency"], ["目标人群", "target_audience"],
+      ["结果预期", "expected_result"], ["能否做成系列", "is_series"]
+    ]);
+    html += groupHtml("② 标题与封面分析", rec.title_cover_analysis, [
+      ["情绪类型", "emotion_type"], ["封面大字 / 核心词", "cover_core_word"],
+      ["信息密度", "info_density"], ["平台提示", "platform_tip"]
+    ]);
+    html += groupHtml("③ 黄金前 3 秒钩子", rec.hook_3s, [
+      ["钩子类型", "type"], ["前3秒原话", "original_line"]
+    ]);
+    html += groupHtml("④ 口播 / 内容结构拆解", rec.script_structure, [
+      ["[黄金前3秒留人]", "hook"], ["[痛点放大/背景铺垫]", "pain_point"],
+      ["[核心干货/案例拆解]", "core_value"], ["[互动/私信/进圈引导]", "cta"]
+    ]);
+    html += groupHtml("⑤ 互动与合规自检", rec.interaction_compliance, [
+      ["评论/转发触发点", "trigger"], ["敏感词风险", "risk_words"], ["安全替换建议", "safe_replacement"]
+    ]);
+    html += '<div class="lab-section-title">⑥ 仿写方案（可直接编辑后保存）</div>';
+    html += plans.map(function (p, i) {
+      return '<div class="lab-plan" data-plan="' + i + '">' +
+        '<div class="lab-plan-head"><span>方案 ' + (i + 1) + '</span>' +
+        '<button class="btn btn-ghost btn-sm" type="button" data-copy-plan="' + i + '">复制本套文案</button></div>' +
+        planFields("p" + i, p) + "</div>";
+    }).join("") || '<p class="hint-text">AI 未返回仿写方案</p>';
+    html += '<div class="lab-btn-row">' +
+      '<button id="lab-save-plans" class="btn btn-primary" type="button">保存仿写修改</button>' +
+      '<button id="lab-copy-tsv" class="btn btn-ghost" type="button">一键复制为 Excel 追踪表行（TSV）</button>' +
+      "</div>";
+    $("lab-result").innerHTML = html;
+    $("lab-result").classList.remove("hidden");
+
+    Array.prototype.forEach.call(document.querySelectorAll("#lab-result [data-copy-plan]"), function (btn) {
+      btn.addEventListener("click", function () {
+        var plan = collectPlans()[Number(btn.getAttribute("data-copy-plan"))];
+        if (!plan) return;
+        copyText("标题：" + plan.title + "\n封面大字：" + plan.cover_text +
+          "\n黄金前3秒口播：" + plan.hook_3s_script + "\n结尾引导：" + plan.ending_cta, "本套仿写文案已复制");
+      });
+    });
+    $("lab-save-plans").addEventListener("click", saveEditedPlans);
+    $("lab-copy-tsv").addEventListener("click", copyLabTsv);
+  }
+
+  function collectPlans() {
+    return Array.prototype.map.call(document.querySelectorAll("#lab-result .lab-plan"), function (el) {
+      var p = {};
+      Array.prototype.forEach.call(el.querySelectorAll(".lab-plan-field"), function (ta) {
+        p[ta.getAttribute("data-field")] = ta.value.trim();
+      });
+      return p;
+    });
+  }
+
+  function saveEditedPlans() {
+    if (!labRecord || !labMaterial) return;
+    var plans = collectPlans();
+    var raw = labRecord.raw_json && typeof labRecord.raw_json === "object" ? labRecord.raw_json : {};
+    raw.rewrite_plans = plans;
+    sb.from("ai_breakdowns").update({ rewrite_plans: plans, raw_json: raw })
+      .eq("id", labRecord.id).then(function (res) {
+        if (res.error) { toast("保存失败：" + res.error.message); return; }
+        labRecord.rewrite_plans = plans;
+        labRecord.raw_json = raw;
+        toast("仿写修改已保存");
+      });
+  }
+
+  function copyLabTsv() {
+    if (!labMaterial) return;
+    var plans = collectPlans();
+    var rows = plans.map(function (p) {
+      return [
+        PLATFORMS[labMaterial.platform] || labMaterial.platform,
+        labMaterial.link || "",
+        p.title || "",
+        p.cover_text || "",
+        p.hook_3s_script || "",
+        p.ending_cta || "",
+        fmtDate(labRecord && labRecord.updated_at ? labRecord.updated_at : new Date().toISOString()),
+        String(labMaterial.likes || 0)
+      ].map(function (v) { return String(v).replace(/[\t\r\n]+/g, " "); }).join("\t");
+    });
+    if (!rows.length) { toast("暂无仿写方案可复制"); return; }
+    copyText(rows.join("\n"), "已复制 " + rows.length + " 行 TSV，可直接粘贴到 Excel");
+  }
+
+  function saveLabFromJson() {
+    if (!labMaterial || !hasLabAccess()) return;
+    var obj;
+    try { obj = parseAiJson($("lab-json-input").value); }
+    catch (e) { $("lab-status").textContent = e.message; return; }
+    var plans = Array.isArray(obj.rewrite_plans) ? obj.rewrite_plans : [];
+    var payload = {
+      material_id: labMaterial.id,
+      created_by: me.id,
+      platform: labMaterial.platform,
+      topic_check: obj.topic_check || {},
+      title_cover_analysis: obj.title_cover_analysis || {},
+      hook_3s: obj.hook_3s || {},
+      script_structure: obj.script_structure || {},
+      interaction_compliance: obj.interaction_compliance || {},
+      rewrite_plans: plans,
+      raw_json: obj
+    };
+    $("lab-status").textContent = "正在保存…";
+    sb.from("ai_breakdowns").upsert(payload, { onConflict: "material_id" }).select("*").single()
+      .then(function (res) {
+        if (res.error) { $("lab-status").textContent = "保存失败：" + res.error.message; return; }
+        labRecord = res.data;
+        labRecords[labMaterial.id] = labRecord;
+        $("lab-status").textContent = "已保存到拆解台（同一素材再次保存会覆盖更新）";
+        renderLabResult(labRecord);
+      });
   }
 
   // ---------- 登录 / 注册 ----------
@@ -709,7 +1048,22 @@
       if (m) openEdit(m);
     });
     $("d-delete").addEventListener("click", deleteDetail);
+    $("d-ai-lab").addEventListener("click", function () {
+      var m = materials.filter(function (x) { return x.id === detailId; })[0];
+      if (m) { closeModal("detail-modal"); openAiLab(m); }
+    });
     $("btn-admin").addEventListener("click", openAdmin);
+    $("btn-ai-lab").addEventListener("click", openAiPicker);
+    $("picker-search").addEventListener("input", function (e) { renderAiPicker(e.target.value); });
+    $("lab-copy-prompt").addEventListener("click", function () {
+      if (!labMaterial) return;
+      copyText(buildLabPrompt(labMaterial, $("lab-extra-copy").value), "拆解 Prompt 已复制，发给大模型即可");
+    });
+    $("lab-auto").addEventListener("click", autoBreakdownPlaceholder);
+    $("lab-parse-save").addEventListener("click", saveLabFromJson);
+    $("lab-reload").addEventListener("click", function () {
+      if (labMaterial) loadLabRecord(labMaterial, false);
+    });
 
     Array.prototype.forEach.call(document.querySelectorAll("[data-close]"), function (btn) {
       btn.addEventListener("click", function () { closeModal(btn.getAttribute("data-close")); });
