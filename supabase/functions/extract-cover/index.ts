@@ -393,12 +393,14 @@ async function fetchAwemeDetailById(awemeId: string, shareType: string): Promise
 }
 
 // Hyperbrowser 云端浏览器一次拿齐抖音：章节兜底文案 + 纯音频/播放地址（需配置 Secrets: HYPERBROWSER_API_KEY）
-async function hyperbrowserDouyinMedia(awemeId: string): Promise<{ chapterCopy: string; desc: string; audioUrls: string[]; durationMs: number }> {
+type HbMedia = { chapterCopy: string; desc: string; cover: string; stats: Stats; audioUrls: string[]; durationMs: number };
+async function hyperbrowserDouyinMedia(awemeId: string, pageKind = "video"): Promise<HbMedia> {
   const key = (Deno.env.get("HYPERBROWSER_API_KEY") || "").trim();
-  if (!key) return { chapterCopy: "", desc: "", audioUrls: [], durationMs: 0 };
-  const js = "(async function(){try{var r=await fetch('/aweme/v1/web/aweme/detail/?aid=6383&device_platform=webapp&channel=channel_pc_web&aweme_id=" + awemeId + "&request_source=600&origin_type=video_page&update_version_code=170400&version_code=190500&version_name=19.5.0&support_h265=0&support_dash=1',{credentials:'include'});var ad=(JSON.parse(await r.text()).aweme_detail)||{};var out=[];var ab=String(ad.chapter_abstract||'').trim();if(ab)out.push(ab);var list=Array.isArray(ad.chapter_list)?ad.chapter_list:[];list.forEach(function(o){if(!o)return;var d=String(o.desc||'').trim(),dt=String(o.detail||'').trim();if(dt)out.push((d?'【'+d+'】':'')+dt);else if(d)out.push(d);});var v=ad.video||{};function pu(uo){if(!uo)return '';if(typeof uo.main_url==='string'&&uo.main_url)return uo.main_url;if(typeof uo.backup_url==='string'&&uo.backup_url)return uo.backup_url;if(Array.isArray(uo)&&uo.length&&typeof uo[0]==='string')return uo[0];return '';}var aus=[];var bra=Array.isArray(v.bit_rate_audio)?v.bit_rate_audio:[];for(var i=0;i<bra.length;i++){var au=pu(bra[i]&&bra[i].audio_meta&&bra[i].audio_meta.url_list);if(au&&aus.indexOf(au)<0)aus.push(au);}if(v.play_addr&&Array.isArray(v.play_addr.url_list)){v.play_addr.url_list.forEach(function(u){if(u&&aus.indexOf(u)<0)aus.push(u);});}return JSON.stringify({copy:out.join('\\n'),desc:String(ad.desc||'').trim(),durationMs:Number(ad.duration||0),audioUrls:aus});}catch(e){return '{}';}})()";
+  const emptyHb = (): HbMedia => ({ chapterCopy: "", desc: "", cover: "", stats: { likes: 0, favorites: 0, comments: 0, shares: 0 }, audioUrls: [], durationMs: 0 });
+  if (!key) return emptyHb();
+  const js = "(async function(){try{var r=await fetch('/aweme/v1/web/aweme/detail/?aid=6383&device_platform=webapp&channel=channel_pc_web&aweme_id=" + awemeId + "&request_source=600&origin_type=video_page&update_version_code=170400&version_code=190500&version_name=19.5.0&support_h265=0&support_dash=1',{credentials:'include'});var ad=(JSON.parse(await r.text()).aweme_detail)||{};var out=[];var ab=String(ad.chapter_abstract||'').trim();if(ab)out.push(ab);var list=Array.isArray(ad.chapter_list)?ad.chapter_list:[];list.forEach(function(o){if(!o)return;var d=String(o.desc||'').trim(),dt=String(o.detail||'').trim();if(dt)out.push((d?'【'+d+'】':'')+dt);else if(d)out.push(d);});var v=ad.video||{};function pu(uo){if(!uo)return '';if(typeof uo.main_url==='string'&&uo.main_url)return uo.main_url;if(typeof uo.backup_url==='string'&&uo.backup_url)return uo.backup_url;if(Array.isArray(uo)&&uo.length&&typeof uo[0]==='string')return uo[0];return '';}var aus=[];var bra=Array.isArray(v.bit_rate_audio)?v.bit_rate_audio:[];for(var i=0;i<bra.length;i++){var au=pu(bra[i]&&bra[i].audio_meta&&bra[i].audio_meta.url_list);if(au&&aus.indexOf(au)<0)aus.push(au);}if(v.play_addr&&Array.isArray(v.play_addr.url_list)){v.play_addr.url_list.forEach(function(u){if(u&&aus.indexOf(u)<0)aus.push(u);});}var cv='';function firstU(uo){if(!uo)return '';if(Array.isArray(uo.url_list)&&uo.url_list[0])return uo.url_list[0];return pu(uo);}cv=firstU(v.cover)||firstU(v.origin_cover)||firstU(v.dynamic_cover)||'';var st=ad.statistics||{};return JSON.stringify({copy:out.join('\\n'),desc:String(ad.desc||'').trim(),cover:cv,stats:{likes:Number(st.digg_count||0),favorites:Number(st.collect_count||0),comments:Number(st.comment_count||0),shares:Number(st.share_count||0)},durationMs:Number(ad.duration||0),audioUrls:aus});}catch(e){return '{}';}})()";
   const body = {
-    url: "https://www.douyin.com/video/" + awemeId,
+    url: "https://www.douyin.com/" + (pageKind === "note" ? "note/" : "video/") + awemeId,
     stealth: "ultra",
     navigation: { waitUntil: "domcontentloaded", waitFor: 4000, timeoutMs: 40000 },
     actions: { mode: "bestEffort", timeoutMs: 60000, steps: [
@@ -416,7 +418,7 @@ async function hyperbrowserDouyinMedia(awemeId: string): Promise<{ chapterCopy: 
       body: JSON.stringify(body),
       signal: ctrl.signal,
     });
-    if (!resp.ok) return { chapterCopy: "", desc: "", audioUrls: [], durationMs: 0 };
+    if (!resp.ok) return emptyHb();
     const root = await resp.json() as Record<string, unknown>;
     const data = (root["data"] || {}) as Record<string, unknown>;
     const ar = (data["actionReplay"] || {}) as Record<string, unknown>;
@@ -431,13 +433,13 @@ async function hyperbrowserDouyinMedia(awemeId: string): Promise<{ chapterCopy: 
         const audioUrls = Array.isArray(j["audioUrls"]) ? (j["audioUrls"] as unknown[]).map(String).filter(Boolean) : [];
         if (copy || desc || audioUrls.length) {
           const chapterFull = copy ? (desc ? copy + "\n\n视频简介：" + desc : copy).slice(0, 2900) : "";
-          return { chapterCopy: chapterFull, desc, audioUrls, durationMs: Number(j["durationMs"] || 0) };
+          return { chapterCopy: chapterFull, desc, cover: clean(String(j["cover"] || "")), stats: (j["stats"] as Stats) || emptyHb().stats, audioUrls, durationMs: Number(j["durationMs"] || 0) };
         }
       } catch { /* next result */ }
     }
   } catch { /* ignore */ }
   finally { clearTimeout(timer); }
-  return { chapterCopy: "", desc: "", audioUrls: [], durationMs: 0 };
+  return emptyHb();
 }
 
 function fmtTs(sec: number): string {
@@ -549,43 +551,63 @@ async function transcribeAudioToTimeline(audioUrls: string[]): Promise<string> {
   }
 }
 
-async function enrichDouyinCopy(base: Extracted, awemeId: string, forceTranscript = false): Promise<Extracted> {
+async function enrichDouyinCopy(base: Extracted, awemeId: string, forceTranscript = false, prefetched?: HbMedia, pageKind = "video"): Promise<Extracted> {
   const existing = (base.copy_text || "").trim();
-  if (!forceTranscript && isTimelineCopy(existing) && existing.length > 120) {
+  if (!forceTranscript && isTimelineCopy(existing) && existing.length > 80) {
     return { ...base, copySource: "transcript" };
   }
-  const media = await hyperbrowserDouyinMedia(awemeId);
+  const media = prefetched || await hyperbrowserDouyinMedia(awemeId, pageKind);
+  let out: Extracted = base;
+  if (media.cover && !base.cover) out = { ...out, cover: media.cover };
+  if (!out.title && media.desc) out = { ...out, title: media.desc.slice(0, 140) };
+  if (media.stats && (out.stats.likes || out.stats.favorites || out.stats.comments || out.stats.shares)) {
+    out = { ...out, stats: out.stats };
+  } else if (media.stats) {
+    out = { ...out, stats: media.stats };
+  }
   if (media.audioUrls.length) {
     try {
       const timeline = await transcribeAudioToTimeline(media.audioUrls);
-      if (timeline && isTimelineCopy(timeline) && timeline.length > 80) {
+      if (timeline && isTimelineCopy(timeline) && timeline.length >= 8) {
         const full = timeline + (media.desc ? "\n\n视频简介：" + media.desc : "");
-        return { ...base, copy_text: full.slice(0, 7800), copySource: "transcript" };
+        return { ...out, copy_text: full.slice(0, 7800), copySource: "transcript" };
       }
     } catch { /* fallback to chapter */ }
   }
   if (media.chapterCopy) {
-    return { ...base, copy_text: media.chapterCopy, copySource: "chapter" };
+    return { ...out, copy_text: media.chapterCopy, copySource: "chapter" };
   }
-  return { ...base, copySource: existing ? "chapter" : "desc" };
+  if (!out.copy_text && media.desc) {
+    return { ...out, copy_text: "视频简介：" + media.desc, copySource: "desc" };
+  }
+  return { ...out, copySource: existing ? "chapter" : "desc" };
+}
+
+async function resolveDouyinUrl(rawUrl: string): Promise<string> {
+  try {
+    const r = await fetch(rawUrl, { headers: DEFAULT_HEADERS, redirect: "follow" });
+    if (r.url) return r.url;
+  } catch { /* fallback */ }
+  try {
+    const r2 = await fetch(rawUrl, { headers: DEFAULT_HEADERS, redirect: "manual" });
+    const loc = r2.headers.get("location") || "";
+    if (loc) return loc;
+  } catch { /* fallback */ }
+  return rawUrl;
 }
 
 async function extractDouyin(rawUrl: string, forceTranscript = false): Promise<Extracted | null> {
-  const resolved = (await fetch(rawUrl, { headers: DEFAULT_HEADERS, redirect: "follow" })).url || rawUrl;
-  const m = resolved.match(/\/(?:video|note|slides)\/(\d+)/) || rawUrl.match(/\/(?:video|note|slides)\/(\d+)/);
+  const resolved = await resolveDouyinUrl(rawUrl);
+  const m = resolved.match(/\/(?:video|note|slides)\/(\d+)/) ||
+            rawUrl.match(/\/(?:video|note|slides)\/(\d+)/) ||
+            resolved.match(/[?&]aweme_id=(\d+)/) ||
+            rawUrl.match(/[?&]aweme_id=(\d+)/);
   if (!m) return null;
   const awemeId = m[1];
-  const shareType = resolved.includes("/note/") ? "note" : resolved.includes("/slides/") ? "slides" : "video";
-  const shareUrl = "https://www.iesdouyin.com/share/" + shareType + "/" + awemeId + "/";
+  const shareType = (resolved.includes("/note/") || resolved.includes("/slides/")) ? "note" : "video";
+  const shareUrl = "https://www.iesdouyin.com/share/" + (shareType === "note" ? "note" : "video") + "/" + awemeId + "/";
 
-  const hasChapter = (d: Record<string, unknown> | null) => {
-    if (!d) return false;
-    const ch = d["chapterInfo"];
-    return Boolean(
-      (ch && typeof ch === "object" && Array.isArray((ch as Record<string, unknown>)["list"])) ||
-      d["chapter_abstract"] || Array.isArray(d["chapter_list"])
-    );
-  };
+  const hasTimeline = (d: Record<string, unknown> | null) => Boolean(d && isTimelineCopy(buildDouyinCopy(d)));
 
   // 第一层：分享页 _ROUTER_DATA
   let shared: Record<string, unknown> | null = null;
@@ -595,20 +617,33 @@ async function extractDouyin(rawUrl: string, forceTranscript = false): Promise<E
     if (rm) {
       const parsed = JSON.parse(rm[1]) as unknown;
       shared = findFirst(parsed, isAwemeDetail);
-      if (shared && !forceTranscript && isTimelineCopy(buildDouyinCopy(shared))) return normalizeAweme(shared);
+      if (shared && !forceTranscript && hasTimeline(shared)) return normalizeAweme(shared);
     }
   } catch { /* next layer */ }
 
   // 第二层：官方 detail API
   const official = await fetchAwemeDetailById(awemeId, shareType);
-  if (official) return enrichDouyinCopy(normalizeAweme(official), awemeId, forceTranscript);
-  if (shared) return enrichDouyinCopy(normalizeAweme(shared), awemeId, forceTranscript);
+  if (official) return enrichDouyinCopy(normalizeAweme(official), awemeId, forceTranscript, undefined, shareType);
+  if (shared) return enrichDouyinCopy(normalizeAweme(shared), awemeId, forceTranscript, undefined, shareType);
 
-  // 第三层：Browserless（需配置 key）
+  // 第三层：直接走 Hyperbrowser 云浏览器（不依赖服务端直连成功，封面/数据/音频一并取回）
+  const hb = await hyperbrowserDouyinMedia(awemeId, shareType);
+  if (hb.desc || hb.audioUrls.length || hb.cover) {
+    const base: Extracted = {
+      cover: hb.cover,
+      title: (hb.desc || "").slice(0, 140),
+      copy_text: hb.chapterCopy || (hb.desc ? "视频简介：" + hb.desc : ""),
+      stats: hb.stats,
+      source: "hyperbrowser",
+    };
+    return enrichDouyinCopy(base, awemeId, forceTranscript, hb, shareType);
+  }
+
+  // 第四层：Browserless（兼容旧配置）
   const b = await browserlessDouyin(shareUrl);
   if (b) {
     const d = findAwemeDetail(b) || b;
-    return enrichDouyinCopy(normalizeAweme(d), awemeId, forceTranscript);
+    return enrichDouyinCopy(normalizeAweme(d), awemeId, forceTranscript, undefined, shareType);
   }
   return null;
 }
