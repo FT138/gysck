@@ -113,7 +113,7 @@
     return Boolean(myProfile && (myProfile.role === "admin" || myProfile.can_use_ai_lab === true));
   }
   function isLabPlatform(m) {
-    return Boolean(m && (m.platform === "douyin" || m.platform === "shipinhao"));
+    return Boolean(m && (m.platform === "douyin" || m.platform === "shipinhao" || m.platform === "xiaohongshu"));
   }
 
   function enterApp() {
@@ -456,7 +456,7 @@
     if (coverBusy) return;
     coverBusy = true;
     extractState = { link: url, done: false };
-    hint.textContent = pendingSave ? "正在提取封面和数据，请稍候…" : "正在自动提取封面、数据和逐字稿（抖音约 1 分钟，请稍候）…";
+    hint.textContent = pendingSave ? "正在提取封面、数据和逐字稿，请稍候…" : "正在自动提取封面、数据和逐字稿（视频约需 1 分钟，请稍候）…";
     sb.functions.invoke("extract-cover", { body: { url: url } })
       .then(function (res) {
         coverBusy = false;
@@ -491,7 +491,7 @@
         }
         hint.textContent = got.length
           ? "已自动提取：" + got.join("、") + "。"
-          : "这条没提取到封面和数据（小红书/视频号经常拿不到），可以手动填，或者先空着。";
+          : "这条部分信息没自动拿到，可以手动填封面图链接，或先保存后进入拆解台再自动补文案。";
         flushPendingSave();
       })
       .catch(function () {
@@ -669,7 +669,7 @@
   function buildLabPrompt(m, copyOverride) {
     var copy = (copyOverride || "").trim() || (m.copy_text || "").trim() || "（暂无原文案，请对照原视频补充）";
     return [
-      "你是一名深耕抖音和视频号的短视频爆款拆解专家。请严格按以下 JSON 格式拆解我提供的对标素材，并给出 2 套可直接开拍的仿写方案（注意规避投资、保本、招商、加V等平台敏感词）：",
+      "你是一名深耕抖音、视频号和小红书的短视频爆款拆解专家。请严格按以下 JSON 格式拆解我提供的对标素材，并给出 2 套可直接开拍的仿写方案（注意规避投资、保本、招商、加V等平台敏感词）：",
       "{",
       '  "platform": "抖音或视频号",',
       '  "topic_check": {',
@@ -821,20 +821,25 @@
     }
     var statusEl = $("lab-copy-status");
     if (statusEl && labMaterial === m && !labCopyBusy) {
+      var triedMiss = copy && labCopySessionMiss[String(m.id || m.link || "")] === copy;
       statusEl.textContent = isTL
         ? "一字不差逐字稿已就绪（带时间线，" + copy.length + " 字），已自动带入拆解 Prompt。"
-        : (copy ? "当前是摘要/简介，正在自动升级为带时间线的逐字口播稿（约需 1 分钟）…" : "正在自动提取逐字口播稿（约需 1 分钟），无需手动粘贴。");
+        : (triedMiss
+          ? "已提取文案，但未检测到口播人声（纯音乐/纯画面或图文笔记）。可点「重新提取逐字稿」重试。"
+          : (copy ? "当前是摘要/简介，正在自动升级为带时间线的逐字口播稿（约需 1 分钟）…" : "正在自动提取逐字口播稿（约需 1 分钟），无需手动粘贴。"));
     }
     var fixBtn = $("lab-fix-copy");
     if (fixBtn) fixBtn.classList.remove("hidden");
   }
 
   var labCopyBusy = false;
+  var labCopySessionMiss = {};
   function ensureLabCopy(m, force) {
     if (!m || !isLabPlatform(m)) return Promise.resolve("");
-    var isDouyin = m.platform === "douyin" || (m.link || "").indexOf("douyin.com") !== -1;
     var cur = (m.copy_text || "").trim();
-    if (!force && cur && (!isDouyin || isTimelineCopy(cur))) return Promise.resolve(cur);
+    var missKey = String(m.id || m.link || "");
+    if (!force && cur && isTimelineCopy(cur)) return Promise.resolve(cur);
+    if (!force && cur && labCopySessionMiss[missKey] === cur) return Promise.resolve(cur);
     if (!/^https?:\/\//i.test(m.link || "")) return Promise.resolve("");
     if (labCopyBusy) return Promise.resolve(cur);
     labCopyBusy = true;
@@ -848,6 +853,8 @@
       var d = res && res.data;
       var copy = String((d && d.copy_text) || "").trim();
       if (copy) {
+        if (isTimelineCopy(copy)) delete labCopySessionMiss[missKey];
+        else labCopySessionMiss[missKey] = copy;
         m.copy_text = copy;
         var inList = materials.filter(function (x) { return x.id === m.id; })[0];
         if (inList) inList.copy_text = copy;

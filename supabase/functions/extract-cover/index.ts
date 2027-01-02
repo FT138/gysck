@@ -35,7 +35,7 @@ const BROWSERLESS_ENDPOINT = "https://production-ams.browserless.io/chromium/bql
 const BROWSERLESS_TIMEOUT_MS = 40_000;
 
 type Stats = { likes: number; favorites: number; comments: number; shares: number };
-type Extracted = { cover: string; coverCandidates?: string[]; title: string; copy_text?: string; copySource?: string; stats: Stats; source: string };
+type Extracted = { cover: string; coverCandidates?: string[]; title: string; copy_text?: string; copySource?: string; stats: Stats; source: string; noSpeech?: boolean };
 
 function cleanCopy(v: unknown): string {
   return String(v ?? "").trim().slice(0, 8000);
@@ -122,11 +122,14 @@ async function persistCoverToStorage(imageUrls: string[], keySeed: string): Prom
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 12000);
+      const referer = /xiaohongshu|xhscdn|rednote/i.test(candidate) ? "https://www.xiaohongshu.com/"
+        : /qq\.com|weixin/i.test(candidate) ? "https://channels.weixin.qq.com/"
+        : "https://www.douyin.com/";
       const resp = await fetch(candidate, {
         headers: {
           "User-Agent": MOBILE_UA,
           Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-          Referer: "https://www.douyin.com/",
+          Referer: referer,
         },
         signal: ctrl.signal,
       });
@@ -173,36 +176,43 @@ function sphShortId(url: string): string {
   return m ? m[1] : "";
 }
 
-async function extractShipinhao(url: string): Promise<Extracted | null> {
-  const id = sphShortId(url);
+async function fetchShipinhaoBase(id: string): Promise<Extracted | null> {
   if (!id) return null;
-  const resp = await fetch(SPH_FEED_API, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/plain, */*",
-      "User-Agent": SPH_UA,
-      Origin: SPH_HOST,
-      Referer: SPH_HOST + "/finder-preview/pages/sph?id=" + id,
-    },
-    body: JSON.stringify({ baseReq: { generalToken: "" }, shortUri: id }),
-  });
-  if (!resp.ok) return null;
-  const d = await resp.json();
-  if (d && d.errCode === 0 && d.data && d.data.feedInfo) {
-    const feed = d.data.feedInfo;
-    return {
-      cover: String(feed.coverUrl || "").trim(),
-      title: String(feed.description || "").trim().slice(0, 140),
-      copy_text: cleanCopy(feed.description),
-      stats: {
-        likes: toNum(feed.likeCountFmt),
-        favorites: toNum(feed.favCountFmt),
-        comments: toNum(feed.commentCountFmt),
-        shares: toNum(feed.forwardCountFmt),
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12_000);
+  try {
+    const resp = await fetch(SPH_FEED_API, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/plain, */*",
+        "User-Agent": SPH_UA,
+        Origin: SPH_HOST,
+        Referer: SPH_HOST + "/finder-preview/pages/sph?id=" + id,
       },
-      source: "shipinhao",
-    };
+      body: JSON.stringify({ baseReq: { generalToken: "" }, shortUri: id }),
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return null;
+    const d = await resp.json();
+    if (d && d.errCode === 0 && d.data && d.data.feedInfo) {
+      const feed = d.data.feedInfo;
+      return {
+        cover: String(feed.coverUrl || "").trim(),
+        title: String(feed.description || "").trim().slice(0, 140),
+        copy_text: cleanCopy(feed.description),
+        stats: {
+          likes: toNum(feed.likeCountFmt),
+          favorites: toNum(feed.favCountFmt),
+          comments: toNum(feed.commentCountFmt),
+          shares: toNum(feed.forwardCountFmt),
+        },
+        source: "shipinhao",
+      };
+    }
+  } catch { /* ignore */ } finally {
+    clearTimeout(timer);
   }
   return null;
 }
@@ -513,42 +523,222 @@ async function transcribeAudioToTimeline(audioUrls: string[]): Promise<string> {
     const alt0 = (alts[0] || {}) as Record<string, unknown>;
     const words = Array.isArray(alt0["words"]) ? alt0["words"] as unknown[] : [];
     if (!words.length) return "";
-
-    // 按每句自然标点或约 20 秒聚合为时间线一行，行首 [mm:ss] 为该行起始时间
-    const lines: string[] = [];
-    let curStart = 0;
-    let buf: string[] = [];
-    let lastEnd = 0;
-    for (const w of words) {
-      if (!w || typeof w !== "object") continue;
-      const wo = w as Record<string, unknown>;
-      const tok = String(wo["punctuated_word"] || wo["word"] || "").trim();
-      if (!tok) continue;
-      const st = Number(wo["start"] || 0);
-      const en = Number(wo["end"] || st);
-      if (!buf.length) {
-        curStart = st;
-        buf.push(tok);
-      } else {
-        const prevLast = buf[buf.length - 1].slice(-1);
-        const nextFirst = tok.charAt(0);
-        buf.push((isAsciiAlnum(prevLast) && isAsciiAlnum(nextFirst) ? " " : "") + tok);
-      }
-      lastEnd = en;
-      const dur = lastEnd - curStart;
-      const curText = buf.join("");
-      const hardBreak = /[。！？!?]$/.test(curText);
-      if (dur >= 18 || curText.length >= 90 || (hardBreak && dur >= 6)) {
-        lines.push("[" + fmtTs(curStart) + "] " + toCnPunct(curText));
-        buf = [];
-      }
-    }
-    if (buf.length) lines.push("[" + fmtTs(curStart) + "] " + toCnPunct(buf.join("")));
-    return lines.join("\n");
+    return wordsToTimeline(words);
   } catch {
     clearTimeout(timer);
     return "";
   }
+}
+
+const toCnPunctGlobal = (s: string): string => s.replace(/, /g, "，").replace(/,/g, "，").replace(/\?/g, "？").replace(/([\u4e00-\u9fa5])!/g, "$1！");
+
+function wordsToTimeline(words: unknown[]): string {
+  const lines: string[] = [];
+  let curStart = 0;
+  let buf: string[] = [];
+  let lastEnd = 0;
+  for (const w of words) {
+    if (!w || typeof w !== "object") continue;
+    const wo = w as Record<string, unknown>;
+    const tok = String(wo["punctuated_word"] || wo["word"] || "").trim();
+    if (!tok) continue;
+    const st = Number(wo["start"] || 0);
+    const en = Number(wo["end"] || st);
+    if (!buf.length) {
+      curStart = st;
+      buf.push(tok);
+    } else {
+      const prevLast = buf[buf.length - 1].slice(-1);
+      const nextFirst = tok.charAt(0);
+      buf.push((isAsciiAlnum(prevLast) && isAsciiAlnum(nextFirst) ? " " : "") + tok);
+    }
+    lastEnd = en;
+    const dur = lastEnd - curStart;
+    const curText = buf.join("");
+    const hardBreak = /[。！？!?]$/.test(curText);
+    if (dur >= 18 || curText.length >= 90 || (hardBreak && dur >= 6)) {
+      lines.push("[" + fmtTs(curStart) + "] " + toCnPunctGlobal(curText));
+      buf = [];
+    }
+  }
+  if (buf.length) lines.push("[" + fmtTs(curStart) + "] " + toCnPunctGlobal(buf.join("")));
+  return lines.join("\n");
+}
+
+function extractDeepgramTimeline(j: Record<string, unknown>): string {
+  const results = (j["results"] || {}) as Record<string, unknown>;
+  const channels = Array.isArray(results["channels"]) ? results["channels"] as unknown[] : [];
+  const ch0 = (channels[0] || {}) as Record<string, unknown>;
+  const alts = Array.isArray(ch0["alternatives"]) ? ch0["alternatives"] as unknown[] : [];
+  const alt0 = (alts[0] || {}) as Record<string, unknown>;
+  const words = Array.isArray(alt0["words"]) ? alt0["words"] as unknown[] : [];
+  if (!words.length) return "";
+  return wordsToTimeline(words);
+}
+
+async function downloadMediaBytes(u: string, referer: string): Promise<Uint8Array | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 60_000);
+  try {
+    const r = await fetch(u, {
+      headers: {
+        "User-Agent": SPH_UA,
+        "Referer": referer,
+      },
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (!r.ok) return null;
+    const ab = new Uint8Array(await r.arrayBuffer());
+    if (ab.byteLength > 2048 && ab.byteLength < 90 * 1024 * 1024) return ab;
+  } catch { clearTimeout(timer); }
+  return null;
+}
+
+// 视频号/小红书等媒体转写：先让 Deepgram 服务端按 URL 直接拉流（快、省内存），失败再下载二进制上传
+async function transcribeMediaUrlsToTimeline(urls: string[], referer: string): Promise<{ timeline: string; noSpeech: boolean }> {
+  const key = (Deno.env.get("DEEPGRAM_API_KEY") || "").trim();
+  if (!key || !urls.length) return { timeline: "", noSpeech: false };
+  const params = new URLSearchParams({ model: "nova-3", language: "zh", punctuate: "true", smart_format: "true" });
+  const endpoint = "https://api.deepgram.com/v1/listen?" + params.toString();
+
+  for (const u of urls.slice(0, 2)) {
+    if (!/^https?:\/\//i.test(u)) continue;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 70_000);
+    try {
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers: { Authorization: "Token " + key, "Content-Type": "application/json" },
+        body: JSON.stringify({ url: u }),
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (!resp.ok) continue;
+      const j = await resp.json() as Record<string, unknown>;
+      const tl = extractDeepgramTimeline(j);
+      if (tl && isTimelineCopy(tl)) return { timeline: tl, noSpeech: false };
+      // HTTP 200 但无词 → 该视频确实无人声（纯音乐/纯画面），不再重复下载重转
+      return { timeline: "", noSpeech: true };
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+
+  for (const u of urls.slice(0, 3)) {
+    const bytes = await downloadMediaBytes(u, referer);
+    if (!bytes) continue;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 90_000);
+    try {
+      const isM4a = /\.m4a(\?|$)/i.test(u);
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers: { Authorization: "Token " + key, "Content-Type": isM4a ? "audio/mp4" : "video/mp4" },
+        body: bytes,
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (!resp.ok) continue;
+      const j = await resp.json() as Record<string, unknown>;
+      const tl = extractDeepgramTimeline(j);
+      if (tl && isTimelineCopy(tl)) return { timeline: tl, noSpeech: false };
+      return { timeline: "", noSpeech: true };
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+  return { timeline: "", noSpeech: false };
+}
+
+// 通过效率坊网页版（在 Hyperbrowser 真实浏览器里执行页面自身的 parseLink）解析视频号/小红书视频直链
+type XlfMedia = { videoUrl: string; title: string; desc: string; cover: string; isVideo: boolean; pics: string[]; status: number; msg: string };
+async function xiaolvFangParseMedia(targetUrl: string): Promise<XlfMedia | null> {
+  const key = (Deno.env.get("HYPERBROWSER_API_KEY") || "").trim();
+  if (!key || !targetUrl) return null;
+  const js = "(async function(){try{" +
+    "window.__xlfResp=null;window.__xlfErr=null;" +
+    "if(typeof window.parseLink!=='function'||(!window.jQuery&&!window.$)){return JSON.stringify({status:-9,msg:'parseLink_not_ready'});}" +
+    "var $=window.jQuery||window.$;var origAjax=$.ajax;" +
+    "$.ajax=function(opts){try{if(opts&&typeof opts.url==='string'&&opts.url.indexOf('/api/url/parse')>=0){var os=opts.success,oe=opts.error;" +
+    "opts.success=function(resp){window.__xlfResp=resp;if(os)return os.apply(this,arguments);};" +
+    "opts.error=function(xhr){window.__xlfErr={status:xhr&&xhr.status};if(oe)return oe.apply(this,arguments);};}}catch(e){}return origAjax.apply(this,arguments);};" +
+    "document.querySelector('#urlInput').value=" + JSON.stringify(targetUrl) + ";" +
+    "try{await parseLink();}catch(e){}" +
+    "for(var i=0;i<56;i++){if(window.__xlfResp||window.__xlfErr)break;await new Promise(function(r){setTimeout(r,500);});}" +
+    "var resp=window.__xlfResp;var d=resp&&resp.data?resp.data:(window.resultResponse||null);" +
+    "var status=resp?Number(resp.status):(window.__xlfErr?Number(window.__xlfErr.status):-1);" +
+    "var msg=resp&&resp.message?String(resp.message):'';" +
+    "var vu='';if(d){vu=String(d.video_url||d.videoUrl||'');if(!vu&&Array.isArray(d.urls)&&d.urls.length)vu=String(d.urls[0]||'');}" +
+    "var pics=d&&Array.isArray(d.pics)?d.pics.filter(function(x){return typeof x==='string'&&x.indexOf('http')===0;}):[];" +
+    "return JSON.stringify({status:status,msg:msg,videoUrl:vu,isVideo:Boolean(d&&(d.isVideo||vu)),title:d?String(d.title||'').trim():'',desc:d?String(d.description||'').trim():'',cover:d?String(d.thumbnail||(pics[0]||'')).trim():'',pics:pics.slice(0,10)});" +
+    "}catch(e){return JSON.stringify({status:-8,msg:String(e)});}})()";
+  const body = {
+    url: "https://www.xiaolvfang.com/",
+    stealth: "ultra",
+    navigation: { waitUntil: "domcontentloaded", waitFor: 2000, timeoutMs: 45000 },
+    actions: { mode: "bestEffort", timeoutMs: 70000, steps: [
+      { type: "wait", until: "duration", durationMs: 3000 },
+      { type: "js", code: js },
+    ] },
+    cache: { maxAgeSeconds: 0 },
+  };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 95_000);
+  try {
+    const resp = await fetch("https://api.hyperbrowser.ai/api/web/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-api-key": key },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) return null;
+    const root = await resp.json() as Record<string, unknown>;
+    const data = (root["data"] || {}) as Record<string, unknown>;
+    const ar = (data["actionReplay"] || {}) as Record<string, unknown>;
+    const results = Array.isArray(ar["results"]) ? ar["results"] : [];
+    for (const r of results) {
+      const ro = r as Record<string, unknown>;
+      const val = ro["value"] !== undefined ? ro["value"] : ro["result"];
+      const j = (typeof val === "string" ? JSON.parse(val) : val) as Record<string, unknown> | null;
+      if (j && typeof j === "object" && ("status" in j)) {
+        return {
+          videoUrl: clean(String(j["videoUrl"] || "")),
+          title: String(j["title"] || "").trim(),
+          desc: String(j["desc"] || "").trim(),
+          cover: clean(String(j["cover"] || "")),
+          isVideo: Boolean(j["isVideo"]),
+          pics: Array.isArray(j["pics"]) ? (j["pics"] as unknown[]).map(String) : [],
+          status: Number(j["status"] || 0),
+          msg: String(j["msg"] || ""),
+        };
+      }
+    }
+  } catch { /* ignore */ } finally {
+    clearTimeout(timer);
+  }
+  return null;
+}
+
+async function extractShipinhao(rawUrl: string, forceTranscript = false): Promise<Extracted | null> {
+  const id = sphShortId(rawUrl);
+  const base = id ? await fetchShipinhaoBase(id) : null;
+  const canonical = id ? "https://weixin.qq.com/sph/" + id : rawUrl;
+  const m = await xiaolvFangParseMedia(canonical);
+  const desc = cleanCopy(m && m.desc ? m.desc : (base ? base.copy_text : ""));
+  const title = String((base && base.title) || (m && m.title) || desc || "").trim().slice(0, 140);
+  const cover = (base && base.cover) || (m && m.cover) || "";
+  const stats = (base && base.stats) || { likes: 0, favorites: 0, comments: 0, shares: 0 };
+  const out: Extracted = { cover, title, copy_text: desc, stats, source: "shipinhao" };
+  if (!m || !m.videoUrl) {
+    return out.copy_text || out.title ? { ...out, noSpeech: false } : null;
+  }
+  const r = await transcribeMediaUrlsToTimeline([m.videoUrl], "https://channels.weixin.qq.com/");
+  if (r.timeline && isTimelineCopy(r.timeline)) {
+    const full = (r.timeline + (desc ? "\n\n视频简介：" + desc : "")).slice(0, 7800);
+    return { ...out, copy_text: full, copySource: "transcript" };
+  }
+  return { ...out, copySource: "desc", noSpeech: r.noSpeech };
 }
 
 async function enrichDouyinCopy(base: Extracted, awemeId: string, forceTranscript = false, prefetched?: HbMedia, pageKind = "video"): Promise<Extracted> {
@@ -662,36 +852,106 @@ async function extractDouyin(rawUrl: string, forceTranscript = false): Promise<E
 }
 
 // ---------- 小红书 ----------
-async function extractXiaohongshu(rawUrl: string): Promise<Extracted | null> {
-  const resolved = (await fetch(rawUrl, { headers: DEFAULT_HEADERS, redirect: "follow" })).url || rawUrl;
-  const m = resolved.match(/\/(?:explore|discovery\/item)\/([a-f0-9]{24})/i) || rawUrl.match(/\/([a-f0-9]{24})/i);
-  const noteId = m ? m[1] : "";
-  const html = await fetchText(resolved, { ...DEFAULT_HEADERS, Referer: "https://www.xiaohongshu.com/" });
-  const sm = html.match(/window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*(?:;|<\/script>)/s);
-  if (!sm) return null;
-  const parsed = JSON.parse(sm[1].replace(/undefined/g, "null")) as unknown;
-  const note = findFirst(parsed, (o) =>
-    (typeof o["noteId"] === "string" || typeof o["desc"] === "string" || typeof o["title"] === "string") &&
-    o["interactInfo"] != null && typeof o["interactInfo"] === "object");
-  if (!note) return null;
-  const ii = (note["interactInfo"] || {}) as Record<string, unknown>;
-  const imgs = note["imageList"] as unknown[] | undefined;
-  const first = imgs && imgs.length > 0 && imgs[0] && typeof imgs[0] === "object"
-    ? (imgs[0] as Record<string, unknown>) : {};
-  const cover = String(first["urlDefault"] || first["url"] || "").trim();
-  const title = [note["title"], note["desc"]].filter((x) => typeof x === "string" && x).join(" ").trim();
-  return {
-    cover: clean(cover),
-    title: title.slice(0, 140),
-    copy_text: cleanCopy(title),
-    stats: {
-      likes: toNum(ii["likedCount"]),
-      favorites: toNum(ii["collectedCount"]),
-      comments: toNum(ii["commentCount"]),
-      shares: toNum(ii["shareCount"]),
-    },
-    source: noteId ? "xiaohongshu" : "xiaohongshu",
-  };
+async function resolveUrlSafe(rawUrl: string, timeoutMs = 10000): Promise<string> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(rawUrl, { headers: DEFAULT_HEADERS, redirect: "follow", signal: ctrl.signal });
+    clearTimeout(timer);
+    return r.url || rawUrl;
+  } catch {
+    clearTimeout(timer);
+    return rawUrl;
+  }
+}
+
+function extractXhsVideoUrls(note: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const video = note["video"];
+  if (!video || typeof video !== "object") return out;
+  const media = (video as Record<string, unknown>)["media"];
+  if (!media || typeof media !== "object") return out;
+  const stream = (media as Record<string, unknown>)["stream"];
+  if (!stream || typeof stream !== "object") return out;
+  for (const arr of Object.values(stream as Record<string, unknown>)) {
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      if (!item || typeof item !== "object") continue;
+      const so = item as Record<string, unknown>;
+      const mu = String(so["masterUrl"] || so["master_url"] || "");
+      if (mu && !out.includes(mu)) out.push(mu);
+      const bu = so["backupUrls"] || so["backup_urls"];
+      if (Array.isArray(bu)) for (const u of bu) { const s = String(u); if (s && !out.includes(s)) out.push(s); }
+    }
+  }
+  return out;
+}
+
+async function extractXiaohongshuNative(rawUrl: string): Promise<{ base: Extracted; desc: string; videoUrls: string[]; isVideo: boolean } | null> {
+  try {
+    const resolved = await resolveUrlSafe(rawUrl, 10000);
+    const html = await fetchText(resolved, { ...DEFAULT_HEADERS, Referer: "https://www.xiaohongshu.com/" }, 12000);
+    const sm = html.match(/window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*(?:;|<\/script>)/s);
+    if (!sm) return null;
+    const parsed = JSON.parse(sm[1].replace(/undefined/g, "null")) as unknown;
+    const note = findFirst(parsed, (o) =>
+      (typeof o["noteId"] === "string" || typeof o["desc"] === "string" || typeof o["title"] === "string") &&
+      o["interactInfo"] != null && typeof o["interactInfo"] === "object");
+    if (!note) return null;
+    const ii = (note["interactInfo"] || {}) as Record<string, unknown>;
+    const imgs = note["imageList"] as unknown[] | undefined;
+    const first = imgs && imgs.length > 0 && imgs[0] && typeof imgs[0] === "object"
+      ? (imgs[0] as Record<string, unknown>) : {};
+    const cover = String(first["urlDefault"] || first["url"] || "").trim();
+    const desc = cleanCopy(note["desc"]);
+    const t = String(note["title"] || "").trim();
+    const videoUrls = extractXhsVideoUrls(note).map(clean);
+    const isVideo = note["type"] === "video" || videoUrls.length > 0;
+    const base: Extracted = {
+      cover: clean(cover),
+      title: (t || desc).slice(0, 140),
+      copy_text: desc,
+      stats: {
+        likes: toNum(ii["likedCount"]),
+        favorites: toNum(ii["collectedCount"]),
+        comments: toNum(ii["commentCount"]),
+        shares: toNum(ii["shareCount"]),
+      },
+      source: "xiaohongshu",
+    };
+    return { base, desc, videoUrls, isVideo };
+  } catch { return null; }
+}
+
+async function extractXiaohongshu(rawUrl: string, forceTranscript = false): Promise<Extracted | null> {
+  // 原生 SSR 多数情况下只有空壳或没有视频流，所以并行准备效率坊真实视频直链解析作为主力/兜底
+  const nativeP = extractXiaohongshuNative(rawUrl);
+  const xlfP = xiaolvFangParseMedia(rawUrl);
+  const [nat, m] = await Promise.all([nativeP, xlfP]);
+
+  const candidates: string[] = [];
+  if (m && m.videoUrl) candidates.push(m.videoUrl);
+  if (nat && nat.videoUrls.length) {
+    for (const u of nat.videoUrls) if (!candidates.includes(u)) candidates.push(u);
+  }
+
+  const desc = cleanCopy((nat && nat.desc) || (m && m.desc) || (nat && nat.base.copy_text) || "");
+  const title = ((nat && nat.base.title) || (m && m.title) || desc || "").trim().slice(0, 140);
+  const cover = (nat && nat.base.cover) || (m && m.cover) || "";
+  const stats = (nat && nat.base.stats) || { likes: 0, favorites: 0, comments: 0, shares: 0 };
+  const out: Extracted = { cover, title, copy_text: desc || title, stats, source: "xiaohongshu" };
+
+  if (!candidates.length) {
+    // 图文笔记或解析失败：有文案则返回文案，标记 noSpeech 避免同一页会话内反复转写
+    if (out.copy_text || out.title || out.cover) return { ...out, noSpeech: true };
+    return null;
+  }
+  const r = await transcribeMediaUrlsToTimeline(candidates, "https://www.xiaohongshu.com/");
+  if (r.timeline && isTimelineCopy(r.timeline)) {
+    const full = (r.timeline + (desc ? "\n\n视频简介：" + desc : "")).slice(0, 7800);
+    return { ...out, copy_text: full, copySource: "transcript" };
+  }
+  return { ...out, copySource: "desc", noSpeech: r.noSpeech };
 }
 
 // ---------- 兜底：解析 og:image ----------
@@ -721,8 +981,8 @@ function pickTitle(html: string): string {
 function detectPlatform(url: string): "douyin" | "xiaohongshu" | "shipinhao" | "other" {
   const u = url.toLowerCase();
   if (/douyin\.com|iesdouyin\.com/.test(u)) return "douyin";
-  if (/xiaohongshu\.com|xhslink\.com/.test(u)) return "xiaohongshu";
-  if (/weixin\.qq\.com\/sph|channels\.weixin\.qq\.com\/finder-preview/.test(u)) return "shipinhao";
+  if (/xiaohongshu\.com|xhslink\.com|rednote\.com/.test(u)) return "xiaohongshu";
+  if (/weixin\.qq\.com\/sph|channels\.weixin\.qq\.com/.test(u)) return "shipinhao";
   return "other";
 }
 
@@ -745,18 +1005,22 @@ Deno.serve(async (req: Request) => {
   let result: Extracted | null = null;
   let attempts = 0;
 
-  // 抖音/小红书偶发网络抖动，最多重试 2 次
-  const maxAttempts = forceTranscript ? 1 : (platform === "douyin" || platform === "xiaohongshu" ? 2 : 1);
+  // 抖音保持原重试策略；视频号/小红书最多尝试 2 次（首次若只拿到简介且非无人声，再补试一次）
+  const isSpOrXhs = platform === "shipinhao" || platform === "xiaohongshu";
+  const maxAttempts = platform === "douyin" ? (forceTranscript ? 1 : 2) : (isSpOrXhs ? 2 : 1);
   for (let i = 1; i <= maxAttempts; i++) {
     attempts = i;
     try {
-      if (platform === "shipinhao") result = await extractShipinhao(url);
+      if (platform === "shipinhao") result = await extractShipinhao(url, forceTranscript);
       else if (platform === "douyin") result = await extractDouyin(url, forceTranscript);
-      else if (platform === "xiaohongshu") result = await extractXiaohongshu(url);
+      else if (platform === "xiaohongshu") result = await extractXiaohongshu(url, forceTranscript);
       else result = null;
-      if (result && (result.cover || result.stats.likes > 0 || result.title)) break;
+      if (result) {
+        if (!isSpOrXhs && (result.cover || result.stats.likes > 0 || result.title)) break;
+        if (isSpOrXhs && (isTimelineCopy(result.copy_text || "") || result.noSpeech || i >= maxAttempts)) break;
+      }
     } catch { /* retry */ }
-    if (i < maxAttempts) await new Promise((r) => setTimeout(r, 1200));
+    if (i < maxAttempts) await new Promise((r) => setTimeout(r, 2500));
   }
 
   if (!result) {
@@ -784,6 +1048,7 @@ Deno.serve(async (req: Request) => {
     title: result.title,
     copy_text: result.copy_text || (platform === "douyin" ? "" : cleanCopy(result.title)),
     copy_source: result.copySource || (isTimelineCopy(result.copy_text || "") ? "transcript" : "desc"),
+    no_speech: Boolean(result.noSpeech),
     stats: result.stats,
     source: result.source,
     attempts,
