@@ -456,7 +456,7 @@
     if (coverBusy) return;
     coverBusy = true;
     extractState = { link: url, done: false };
-    hint.textContent = pendingSave ? "正在提取封面和数据，请稍候…" : "正在自动提取封面和完整文案（首次约需 30 秒）…";
+    hint.textContent = pendingSave ? "正在提取封面和数据，请稍候…" : "正在自动提取封面、数据和逐字稿（抖音约 1 分钟，请稍候）…";
     sb.functions.invoke("extract-cover", { body: { url: url } })
       .then(function (res) {
         coverBusy = false;
@@ -717,7 +717,7 @@
       "以下是待拆解素材：",
       "- 平台：" + (PLATFORMS[m.platform] || m.platform),
       "- 标题：" + (m.title || ""),
-      "- 原文案：" + copy,
+      "- 原文案（口播逐字稿，方括号内为时间线起点）：" + copy,
       "- 数据：点赞 " + (m.likes || 0) + " / 收藏 " + (m.favorites || 0) +
         " / 评论 " + (m.comments_count || 0) + " / 分享 " + (m.shares_count || 0)
     ].join("\n");
@@ -772,8 +772,25 @@
     });
   }
 
+  function isTimelineCopy(t) {
+    return /\[\d{1,3}:\d{2}\]\s*\S/.test(t || "");
+  }
+
+  function renderTimelineCopyHtml(copy) {
+    var rows = [], notes = [];
+    String(copy || "").split("\n").forEach(function (line) {
+      line = line.trim();
+      if (!line) return;
+      var m = line.match(/^\[(\d{1,3}:\d{2})\]\s*([\s\S]*)$/);
+      if (m) rows.push('<div class="lab-ts-row"><span class="lab-ts-time">' + esc(m[1]) + '</span><span class="lab-ts-text">' + esc(m[2]) + "</span></div>");
+      else notes.push('<div class="lab-copy-note">' + esc(line) + "</div>");
+    });
+    return rows.join("") + notes.join("");
+  }
+
   function renderLabMaterial(m) {
     var copy = (m.copy_text || "").trim();
+    var isTL = isTimelineCopy(copy);
     $("lab-material").innerHTML =
       (m.cover_url ? '<img src="' + esc(m.cover_url) + '" alt="">' : "") +
       '<div class="lab-material-info">' +
@@ -788,39 +805,48 @@
         '<div class="lab-material-link">' + esc(m.link) + "</div>" +
       "</div>";
     var details = $("lab-copy-details");
-    if (details) {
+    var fullEl = $("lab-full-copy");
+    if (details && fullEl) {
       if (copy) {
         details.classList.remove("hidden");
-        $("lab-copy-summary").textContent = "查看完整文案（" + copy.length + " 字）";
-        $("lab-full-copy").textContent = copy;
+        $("lab-copy-summary").textContent = isTL
+          ? "逐字口播稿 · 时间线（共 " + copy.length + " 字，点击展开/收起）"
+          : "当前文案（非逐字稿，" + copy.length + " 字）";
+        if (isTL) fullEl.innerHTML = renderTimelineCopyHtml(copy);
+        else fullEl.textContent = copy;
       } else {
         details.classList.add("hidden");
-        $("lab-full-copy").textContent = "";
+        fullEl.textContent = "";
       }
     }
     var statusEl = $("lab-copy-status");
-    if (statusEl && labMaterial === m) {
-      statusEl.textContent = copy
-        ? "文案已就绪（" + copy.length + " 字），将自动带入拆解 Prompt。"
-        : "完整文案正在自动提取（首次约需 30 秒），无需手动粘贴。";
+    if (statusEl && labMaterial === m && !labCopyBusy) {
+      statusEl.textContent = isTL
+        ? "一字不差逐字稿已就绪（带时间线，" + copy.length + " 字），已自动带入拆解 Prompt。"
+        : (copy ? "当前是摘要/简介，正在自动升级为带时间线的逐字口播稿（约需 1 分钟）…" : "正在自动提取逐字口播稿（约需 1 分钟），无需手动粘贴。");
     }
+    var fixBtn = $("lab-fix-copy");
+    if (fixBtn) fixBtn.classList.remove("hidden");
   }
 
   var labCopyBusy = false;
   function ensureLabCopy(m, force) {
     if (!m || !isLabPlatform(m)) return Promise.resolve("");
-    if (!force && (m.copy_text || "").trim()) return Promise.resolve(m.copy_text);
+    var isDouyin = m.platform === "douyin" || (m.link || "").indexOf("douyin.com") !== -1;
+    var cur = (m.copy_text || "").trim();
+    if (!force && cur && (!isDouyin || isTimelineCopy(cur))) return Promise.resolve(cur);
     if (!/^https?:\/\//i.test(m.link || "")) return Promise.resolve("");
-    if (labCopyBusy) return Promise.resolve("");
+    if (labCopyBusy) return Promise.resolve(cur);
     labCopyBusy = true;
     var statusEl = $("lab-copy-status");
     var fixBtn = $("lab-fix-copy");
-    if (fixBtn) fixBtn.classList.add("hidden");
-    if (statusEl) statusEl.textContent = "正在自动提取完整文案（首次约需 30 秒）…";
-    return sb.functions.invoke("extract-cover", { body: { url: m.link } }).then(function (res) {
+    if (fixBtn) fixBtn.disabled = true;
+    if (statusEl) statusEl.textContent = "正在提取音频并转写一字不差的逐字稿（约 1 分钟，完成后自动按时间线填入）…";
+    return sb.functions.invoke("extract-cover", { body: { url: m.link, forceTranscript: Boolean(force) } }).then(function (res) {
       labCopyBusy = false;
+      if (fixBtn) fixBtn.disabled = false;
       var d = res && res.data;
-      var copy = String((d && (d.copy_text || d.title)) || "").trim();
+      var copy = String((d && d.copy_text) || "").trim();
       if (copy) {
         m.copy_text = copy;
         var inList = materials.filter(function (x) { return x.id === m.id; })[0];
@@ -830,17 +856,21 @@
             statusEl.textContent = "文案已提取，但回填素材库失败：" + r.error.message;
           }
         });
-        if (labMaterial === m) renderLabMaterial(m);
+        if (labMaterial === m) {
+          renderLabMaterial(m);
+          if (!isTimelineCopy(copy) && statusEl) {
+            statusEl.textContent = "已提取文案，但暂未拿到逐字稿（可点「重新提取逐字稿」重试）。";
+          }
+        }
         return copy;
       }
-      if (statusEl && labMaterial === m) statusEl.textContent = "这条暂时没提取到文案，可点「去重新提取」重试。";
-      if (fixBtn && labMaterial === m) fixBtn.classList.remove("hidden");
-      return "";
+      if (statusEl && labMaterial === m) statusEl.textContent = "这条暂时没提取到逐字稿，可点「重新提取逐字稿」重试。";
+      return cur;
     }).catch(function () {
       labCopyBusy = false;
-      if (statusEl && labMaterial === m) statusEl.textContent = "文案提取失败，可点「去重新提取」重试。";
-      if (fixBtn && labMaterial === m) fixBtn.classList.remove("hidden");
-      return "";
+      if (fixBtn) fixBtn.disabled = false;
+      if (statusEl && labMaterial === m) statusEl.textContent = "逐字稿提取失败，可点「重新提取逐字稿」重试。";
+      return cur;
     });
   }
 
@@ -852,11 +882,10 @@
     $("lab-status").textContent = "";
     $("lab-result").classList.add("hidden");
     $("lab-result").innerHTML = "";
-    $("lab-fix-copy").classList.add("hidden");
     renderLabMaterial(m);
     openModal("ai-lab-modal");
     loadLabRecord(m, true);
-    if (!(m.copy_text || "").trim()) ensureLabCopy(m);
+    ensureLabCopy(m);
   }
 
   function loadLabRecord(m, silent) {
@@ -1128,11 +1157,9 @@
     });
     $("lab-fix-copy").addEventListener("click", function () {
       if (!labMaterial) return;
-      var m = labMaterial;
-      closeModal("ai-lab-modal");
-      openEdit(m);
-      tryExtractCover(m.link, true);
-      toast("已打开素材编辑并重新提取，保存后重新进入拆解台");
+      ensureLabCopy(labMaterial, true).then(function (copy) {
+        if (copy) toast(isTimelineCopy(copy) ? "已重新提取并填充时间线逐字稿" : "已提取文案");
+      });
     });
     $("lab-auto").addEventListener("click", autoBreakdownPlaceholder);
     $("lab-parse-save").addEventListener("click", saveLabFromJson);

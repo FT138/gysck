@@ -269,6 +269,21 @@ main { max-width: 1280px; margin: 0 auto; padding: 16px 20px 60px; width: 100%; 
   font-size: 13px; line-height: 1.6; color: #374151;
   white-space: pre-wrap; word-break: break-word;
 }
+.lab-ts-row {
+  display: flex; gap: 10px; align-items: flex-start;
+  padding: 6px 0; border-bottom: 1px dashed #f0f2f7;
+  white-space: normal;
+}
+.lab-ts-row:last-child { border-bottom: 0; }
+.lab-ts-time {
+  flex: 0 0 auto; font-family: Consolas, monospace; font-size: 12px; font-weight: 600;
+  color: #2563eb; background: #eff6ff; border-radius: 6px; padding: 1px 7px; margin-top: 1px;
+}
+.lab-ts-text { flex: 1; min-width: 0; white-space: normal; }
+.lab-copy-note {
+  margin-top: 10px; padding-top: 8px; border-top: 1px solid #eef0f5;
+  color: #6b7280; font-size: 12px; white-space: pre-wrap;
+}
 .lab-block {
   border: 1px solid #e5e8ef; border-radius: 12px;
   padding: 14px 16px; margin-bottom: 14px; background: #fff;

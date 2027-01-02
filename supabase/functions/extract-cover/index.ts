@@ -440,143 +440,6 @@ async function hyperbrowserDouyinMedia(awemeId: string): Promise<{ chapterCopy: 
   return { chapterCopy: "", desc: "", audioUrls: [], durationMs: 0 };
 }
 
-// ---------- fMP4 无损切片：按 moof 边界切成约 30s 一段，无需 ffmpeg ----------
-type Mp4Box = { type: string; start: number; size: number; header: number };
-
-function mp4Boxes(buf: Uint8Array, start: number, end: number): Mp4Box[] {
-  const out: Mp4Box[] = [];
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  let pos = start;
-  while (pos + 8 <= end) {
-    let size = dv.getUint32(pos);
-    const type = String.fromCharCode(buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]);
-    let header = 8;
-    if (size === 1) {
-      if (pos + 16 > end) break;
-      size = dv.getUint32(pos + 8) * 4294967296 + dv.getUint32(pos + 12);
-      header = 16;
-    } else if (size === 0) {
-      size = end - pos;
-    }
-    if (size < 8) break;
-    out.push({ type, start: pos, size, header });
-    pos += size;
-  }
-  return out;
-}
-
-function sliceFmp4Audio(data: Uint8Array, targetSec = 28): Array<{ start: number; end: number; bytes: Uint8Array }> {
-  const top = mp4Boxes(data, 0, data.byteLength);
-  const moov = top.find((b) => b.type === "moov");
-  const ftyp = top.find((b) => b.type === "ftyp");
-  if (!moov || !ftyp) return [];
-  let timescale = 44100;
-  const walk = (s: number, e: number, depth: number) => {
-    for (const b of mp4Boxes(data, s, e)) {
-      if (b.type === "mdhd") {
-        const o = b.start + b.header;
-        timescale = data[o] === 1 ? new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(o + 20) : new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(o + 12);
-      } else if (depth < 4 && (b.type === "trak" || b.type === "mdia")) {
-        walk(b.start + b.header, b.start + b.size, depth + 1);
-      }
-    }
-  };
-  walk(moov.start + moov.header, moov.start + moov.size, 0);
-  if (!timescale) timescale = 44100;
-
-  const concatU8 = (parts: Uint8Array[]): Uint8Array => {
-    const total = parts.reduce((n, p) => n + p.byteLength, 0);
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const p of parts) { out.set(p, off); off += p.byteLength; }
-    return out;
-  };
-  const header = concatU8([data.slice(ftyp.start, ftyp.start + ftyp.size), data.slice(moov.start, moov.start + moov.size)]);
-
-  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const zeroTfdt = (frag: Uint8Array): Uint8Array => {
-    const fdv = new DataView(frag.buffer, frag.byteOffset, frag.byteLength);
-    for (const b of mp4Boxes(frag, 0, frag.byteLength)) {
-      if (b.type !== "moof") continue;
-      for (const ct of mp4Boxes(frag, b.start + b.header, b.start + b.size)) {
-        if (ct.type !== "traf") continue;
-        for (const dt of mp4Boxes(frag, ct.start + ct.header, ct.start + ct.size)) {
-          if (dt.type === "tfdt") {
-            const o = dt.start + dt.header;
-            if (frag[o] === 1) fdv.setBigUint64(o + 4, BigInt(0));
-            else fdv.setUint32(o + 4, 0);
-          }
-        }
-      }
-    }
-    return frag;
-  };
-
-  const frags: Array<{ start: number; end: number; dur: number }> = [];
-  for (let i = 0; i < top.length; i++) {
-    if (top[i].type !== "moof") continue;
-    const m = top[i];
-    let endOff = m.start + m.size;
-    for (let j = i + 1; j < top.length; j++) {
-      if (top[j].start < endOff) continue;
-      if (top[j].type === "mdat") { endOff = top[j].start + top[j].size; }
-      break;
-    }
-    let dur = 0, defaultDur = 0;
-    for (const ct of mp4Boxes(data, m.start + m.header, m.start + m.size)) {
-      if (ct.type !== "traf") continue;
-      for (const dt of mp4Boxes(data, ct.start + ct.header, ct.start + ct.size)) {
-        if (dt.type === "tfhd") {
-          const o = dt.start + dt.header;
-          const flags = dv.getUint32(o) & 0xffffff;
-          let p = o + 8;
-          if (flags & 1) p += 4;
-          if (flags & 2) p += 8;
-          if (flags & 8) { defaultDur = dv.getUint32(p); p += 4; }
-        } else if (dt.type === "trun") {
-          const o = dt.start + dt.header;
-          const flags = dv.getUint32(o) & 0xffffff;
-          const cnt = dv.getUint32(o + 4);
-          let p = o + 8;
-          if (flags & 1) p += 4;
-          if (flags & 4) p += 4;
-          for (let k = 0; k < cnt; k++) {
-            if (flags & 0x100) { dur += dv.getUint32(p); p += 4; }
-            else dur += defaultDur;
-            if (flags & 0x200) p += 4;
-            if (flags & 0x400) p += 4;
-            if (flags & 0x800) p += 4;
-          }
-        }
-      }
-    }
-    if (dur > 0) frags.push({ start: m.start, end: endOff, dur });
-  }
-  if (!frags.length) return [];
-
-  const chunks: Array<{ start: number; end: number; bytes: Uint8Array }> = [];
-  let curParts: Uint8Array[] = [header];
-  let curLen = header.byteLength;
-  let elapsed = 0;
-  let startSec = 0;
-  const flush = () => {
-    chunks.push({ start: Math.round(startSec * 100) / 100, end: Math.round((startSec + elapsed) * 100) / 100, bytes: concatU8(curParts) });
-    startSec += elapsed;
-    elapsed = 0;
-    curParts = [header];
-    curLen = header.byteLength;
-  };
-  for (const f of frags) {
-    if (elapsed >= targetSec && curLen > header.byteLength && chunks.length < 40) flush();
-    const raw = data.slice(f.start, f.end);
-    curParts.push(elapsed === 0 ? zeroTfdt(raw) : raw);
-    curLen += raw.byteLength;
-    elapsed += f.dur / timescale;
-  }
-  if (elapsed > 0.5 && curLen > header.byteLength) flush();
-  return chunks;
-}
-
 function fmtTs(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
   return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
@@ -586,44 +449,16 @@ function isTimelineCopy(text: string): boolean {
   return /\[\d{1,3}:\d{2}\]\s*\S/.test(text || "");
 }
 
-async function transcribeChunkSf(chunkBytes: Uint8Array, key: string): Promise<string> {
-  const endpoints = [
-    "https://api.siliconflow.cn/v1/audio/transcriptions",
-    "https://api.siliconflow.com/v1/audio/transcriptions",
-  ];
-  for (const ep of endpoints) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 60_000);
-      try {
-        const form = new FormData();
-        form.append("model", "FunAudioLLM/SenseVoiceSmall");
-        form.append("file", new File([chunkBytes as unknown as BlobPart], "chunk.m4a", { type: "audio/mp4" }));
-        const resp = await fetch(ep, { method: "POST", headers: { Authorization: "Bearer " + key }, body: form, signal: ctrl.signal });
-        clearTimeout(timer);
-        if (resp.status === 401 || resp.status === 403) return ""; // key 无效，直接终止重试
-        if (!resp.ok) continue;
-        const j = await resp.json() as Record<string, unknown>;
-        const t = String(j["text"] || "").replace(/<\|[^|]*\|>/g, "").replace(/\s+/g, " ").trim();
-        if (t) return t;
-      } catch { clearTimeout(timer); }
-      await new Promise((r) => setTimeout(r, 800));
-    }
-  }
-  return "";
-}
-
-async function transcribeAudioToTimeline(audioUrls: string[]): Promise<string> {
-  const key = (Deno.env.get("SILICONFLOW_API_KEY") || "").trim();
-  if (!key || !audioUrls.length) return "";
-  let audioBuf: Uint8Array | null = null;
+// Deepgram Nova-3 语音识别（原生逐词精确时间戳，$200 免费额度无需绑卡/无需实名）
+// 需在 Supabase Secrets 配置 DEEPGRAM_API_KEY
+async function downloadDouyinAudio(audioUrls: string[]): Promise<Uint8Array | null> {
   for (const u of audioUrls.slice(0, 4)) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 45_000);
     try {
       const r = await fetch(u, {
         headers: {
-          "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
+          "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
           "Referer": "https://www.douyin.com/",
         },
         signal: ctrl.signal,
@@ -631,36 +466,87 @@ async function transcribeAudioToTimeline(audioUrls: string[]): Promise<string> {
       clearTimeout(timer);
       if (!r.ok) continue;
       const ab = new Uint8Array(await r.arrayBuffer());
-      if (ab.byteLength > 2048 && ab.byteLength < 60 * 1024 * 1024) { audioBuf = ab; break; }
+      if (ab.byteLength > 2048 && ab.byteLength < 60 * 1024 * 1024) return ab;
     } catch { clearTimeout(timer); }
   }
-  if (!audioBuf) return "";
+  return null;
+}
 
-  let chunks = sliceFmp4Audio(audioBuf, 28);
-  if (!chunks.length) {
-    // 非分片 MP4（或完整视频）：体积不大时直接整体转写（后端 FunASR 自带 VAD 自动分段）
-    if (audioBuf.byteLength > 20 * 1024 * 1024) return "";
-    chunks = [{ start: 0, end: audioBuf.byteLength, bytes: audioBuf }];
-  }
+function isAsciiAlnum(ch: string): boolean {
+  return /^[A-Za-z0-9]$/.test(ch);
+}
 
-  // 并发 4 路转写，保持顺序拼接
-  const texts: string[] = new Array(chunks.length).fill("");
-  let nextIdx = 0;
-  const worker = async () => {
-    while (true) {
-      const i = nextIdx++;
-      if (i >= chunks.length) return;
-      texts[i] = await transcribeChunkSf(chunks[i].bytes, key);
+async function transcribeAudioToTimeline(audioUrls: string[]): Promise<string> {
+  const toCnPunct = (s: string): string => s.replace(/, /g, "，").replace(/,/g, "，").replace(/\?/g, "？").replace(/([\u4e00-\u9fa5])!/g, "$1！");
+  const key = (Deno.env.get("DEEPGRAM_API_KEY") || "").trim();
+  if (!key || !audioUrls.length) return "";
+  const audio = await downloadDouyinAudio(audioUrls);
+  if (!audio) return "";
+
+  const params = new URLSearchParams({
+    model: "nova-3",
+    language: "zh",
+    punctuate: "true",
+    smart_format: "true",
+  });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 90_000);
+  try {
+    const resp = await fetch("https://api.deepgram.com/v1/listen?" + params.toString(), {
+      method: "POST",
+      headers: {
+        Authorization: "Token " + key,
+        "Content-Type": "audio/mp4",
+      },
+      body: audio,
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return "";
+    const j = await resp.json() as Record<string, unknown>;
+    const results = (j["results"] || {}) as Record<string, unknown>;
+    const channels = Array.isArray(results["channels"]) ? results["channels"] as unknown[] : [];
+    const ch0 = (channels[0] || {}) as Record<string, unknown>;
+    const alts = Array.isArray(ch0["alternatives"]) ? ch0["alternatives"] as unknown[] : [];
+    const alt0 = (alts[0] || {}) as Record<string, unknown>;
+    const words = Array.isArray(alt0["words"]) ? alt0["words"] as unknown[] : [];
+    if (!words.length) return "";
+
+    // 按每句自然标点或约 20 秒聚合为时间线一行，行首 [mm:ss] 为该行起始时间
+    const lines: string[] = [];
+    let curStart = 0;
+    let buf: string[] = [];
+    let lastEnd = 0;
+    for (const w of words) {
+      if (!w || typeof w !== "object") continue;
+      const wo = w as Record<string, unknown>;
+      const tok = String(wo["punctuated_word"] || wo["word"] || "").trim();
+      if (!tok) continue;
+      const st = Number(wo["start"] || 0);
+      const en = Number(wo["end"] || st);
+      if (!buf.length) {
+        curStart = st;
+        buf.push(tok);
+      } else {
+        const prevLast = buf[buf.length - 1].slice(-1);
+        const nextFirst = tok.charAt(0);
+        buf.push((isAsciiAlnum(prevLast) && isAsciiAlnum(nextFirst) ? " " : "") + tok);
+      }
+      lastEnd = en;
+      const dur = lastEnd - curStart;
+      const curText = buf.join("");
+      const hardBreak = /[。！？!?]$/.test(curText);
+      if (dur >= 18 || curText.length >= 90 || (hardBreak && dur >= 6)) {
+        lines.push("[" + fmtTs(curStart) + "] " + toCnPunct(curText));
+        buf = [];
+      }
     }
-  };
-  const poolSize = Math.min(4, chunks.length);
-  await Promise.all(Array.from({ length: poolSize }, () => worker()));
-
-  const lines: string[] = [];
-  for (let i = 0; i < chunks.length; i++) {
-    if (texts[i]) lines.push("[" + fmtTs(chunks[i].start) + "] " + texts[i]);
+    if (buf.length) lines.push("[" + fmtTs(curStart) + "] " + toCnPunct(buf.join("")));
+    return lines.join("\n");
+  } catch {
+    clearTimeout(timer);
+    return "";
   }
-  return lines.join("\n");
 }
 
 async function enrichDouyinCopy(base: Extracted, awemeId: string, forceTranscript = false): Promise<Extracted> {

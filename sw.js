@@ -2,8 +2,8 @@
    策略：只缓存本站静态资源；Supabase 的登录/数据请求一律走网络，保证实时。
    静态资源网络优先（绕过浏览器 HTTP 缓存），离线回退缓存；
    新版本激活时自动刷新已打开的旧页面，避免一直看到旧版界面。 */
-const CACHE = 'sucaiku-static-v9';
-const V = '9';
+const CACHE = 'sucaiku-static-v10';
+const V = '10';
 const BASE = self.location.pathname.replace(/sw\.js$/, '');
 const ASSETS = [
   BASE,
