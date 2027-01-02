@@ -46,9 +46,10 @@ function buildDouyinCopy(a: Record<string, unknown>): string {
   const ch = (a["chapterInfo"] && typeof a["chapterInfo"] === "object"
     ? a["chapterInfo"] : {}) as Record<string, unknown>;
   const parts: string[] = [];
-  const abstract = cleanCopy(ch["chapterAbstract"]);
+  const abstract = cleanCopy(ch["chapterAbstract"]) || cleanCopy(a["chapter_abstract"]);
   if (abstract) parts.push(abstract);
-  const list = Array.isArray(ch["list"]) ? ch["list"] : [];
+  const list = Array.isArray(ch["list"]) ? ch["list"]
+    : Array.isArray(a["chapter_list"]) ? (a["chapter_list"] as unknown[]) : [];
   for (const item of list) {
     if (!item || typeof item !== "object") continue;
     const o = item as Record<string, unknown>;
@@ -371,7 +372,8 @@ async function fetchAwemeDetailById(awemeId: string, shareType: string): Promise
   const params = new URLSearchParams({
     aweme_id: awemeId, aid: "6383", device_platform: "webapp", channel: "channel_pc_web",
     request_source: "600", origin_type: "video_page",
-    pc_client_type: "1", version_code: "290100", version_name: "29.1.0",
+    pc_client_type: "1", version_code: "190500", version_name: "19.5.0", update_version_code: "170400",
+    support_h265: "0", support_dash: "1", pc_libra_divert: "Windows",
     cookie_enabled: "true", screen_width: "1920", screen_height: "1080",
     browser_language: "zh-CN", browser_platform: "Win32", browser_name: "Chrome",
     browser_version: "126.0.0.0", browser_online: "true", engine_name: "Blink",
@@ -390,6 +392,62 @@ async function fetchAwemeDetailById(awemeId: string, shareType: string): Promise
   } catch { return null; }
 }
 
+// Hyperbrowser 云端浏览器抓取抖音章节要点（需配置 Secrets: HYPERBROWSER_API_KEY）
+// 服务端直连 detail API 不返回章节字段；真实浏览器上下文内同源请求可拿到 chapter_abstract / chapter_list
+async function hyperbrowserDouyinChapters(awemeId: string): Promise<string> {
+  const key = (Deno.env.get("HYPERBROWSER_API_KEY") || "").trim();
+  if (!key) return "";
+  const js = "(function(){return fetch('/aweme/v1/web/aweme/detail/?aid=6383&device_platform=webapp&channel=channel_pc_web&aweme_id=" + awemeId + "&request_source=600&origin_type=video_page&update_version_code=170400&version_code=190500&version_name=19.5.0&support_h265=0&support_dash=1',{credentials:'include'}).then(function(r){return r.text();}).then(function(t){var ad=(JSON.parse(t).aweme_detail)||{};var out=[];var ab=String(ad.chapter_abstract||'').trim();if(ab)out.push(ab);var list=Array.isArray(ad.chapter_list)?ad.chapter_list:[];list.forEach(function(o){if(!o)return;var d=String(o.desc||'').trim(),dt=String(o.detail||'').trim();if(dt)out.push((d?'【'+d+'】':'')+dt);else if(d)out.push(d);});return JSON.stringify({copy:out.join('\\n'),desc:String(ad.desc||'').trim()});}).catch(function(){return '{}';});})()";
+  const body = {
+    url: "https://www.douyin.com/video/" + awemeId,
+    stealth: "ultra",
+    outputs: { formats: ["markdown"] },
+    navigation: { waitUntil: "domcontentloaded", waitFor: 5000, timeoutMs: 40000 },
+    actions: { mode: "bestEffort", timeoutMs: 60000, steps: [
+      { type: "wait", until: "duration", durationMs: 4000 },
+      { type: "js", code: js },
+    ] },
+    cache: { maxAgeSeconds: 86400 },
+  };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 80_000);
+  try {
+    const resp = await fetch("https://api.hyperbrowser.ai/api/web/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-api-key": key },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    if (!resp.ok) return "";
+    const root = await resp.json() as Record<string, unknown>;
+    const data = (root["data"] || {}) as Record<string, unknown>;
+    const ar = (data["actionReplay"] || {}) as Record<string, unknown>;
+    const results = Array.isArray(ar["results"]) ? ar["results"] : [];
+    for (const r of results) {
+      const val = (r as Record<string, unknown>)["value"];
+      if (typeof val !== "string") continue;
+      try {
+        const j = JSON.parse(val) as Record<string, unknown>;
+        const copy = String(j["copy"] || "").trim();
+        if (!copy) continue;
+        const desc = cleanCopy(j["desc"]);
+        const full = desc ? copy + "\n\n视频简介：" + desc : copy;
+        return full.slice(0, 2900);
+      } catch { /* next result */ }
+    }
+    return "";
+  } catch { return ""; }
+  finally { clearTimeout(timer); }
+}
+
+async function enrichDouyinCopy(base: Extracted, awemeId: string): Promise<Extracted> {
+  const existing = base.copy_text || "";
+  if (existing.includes("【") && existing.length > 120) return base; // 已有章节要点，避免重复消耗额度
+  const extra = await hyperbrowserDouyinChapters(awemeId);
+  if (extra) return { ...base, copy_text: extra };
+  return base;
+}
+
 async function extractDouyin(rawUrl: string): Promise<Extracted | null> {
   const resolved = (await fetch(rawUrl, { headers: DEFAULT_HEADERS, redirect: "follow" })).url || rawUrl;
   const m = resolved.match(/\/(?:video|note|slides)\/(\d+)/) || rawUrl.match(/\/(?:video|note|slides)\/(\d+)/);
@@ -399,8 +457,12 @@ async function extractDouyin(rawUrl: string): Promise<Extracted | null> {
   const shareUrl = "https://www.iesdouyin.com/share/" + shareType + "/" + awemeId + "/";
 
   const hasChapter = (d: Record<string, unknown> | null) => {
-    const ch = d && d["chapterInfo"];
-    return Boolean(ch && typeof ch === "object" && Array.isArray((ch as Record<string, unknown>)["list"]));
+    if (!d) return false;
+    const ch = d["chapterInfo"];
+    return Boolean(
+      (ch && typeof ch === "object" && Array.isArray((ch as Record<string, unknown>)["list"])) ||
+      d["chapter_abstract"] || Array.isArray(d["chapter_list"])
+    );
   };
 
   // 第一层：分享页 _ROUTER_DATA
@@ -415,16 +477,16 @@ async function extractDouyin(rawUrl: string): Promise<Extracted | null> {
     }
   } catch { /* next layer */ }
 
-  // 第二层：官方 detail API（含 chapterInfo 章节要点）
+  // 第二层：官方 detail API
   const official = await fetchAwemeDetailById(awemeId, shareType);
-  if (official) return normalizeAweme(official);
-  if (shared) return normalizeAweme(shared);
+  if (official) return enrichDouyinCopy(normalizeAweme(official), awemeId);
+  if (shared) return enrichDouyinCopy(normalizeAweme(shared), awemeId);
 
   // 第三层：Browserless（需配置 key）
   const b = await browserlessDouyin(shareUrl);
   if (b) {
     const d = findAwemeDetail(b) || b;
-    return normalizeAweme(d);
+    return enrichDouyinCopy(normalizeAweme(d), awemeId);
   }
   return null;
 }

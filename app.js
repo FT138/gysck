@@ -456,7 +456,7 @@
     if (coverBusy) return;
     coverBusy = true;
     extractState = { link: url, done: false };
-    hint.textContent = pendingSave ? "正在提取封面和数据，请稍候…" : "正在自动提取封面…";
+    hint.textContent = pendingSave ? "正在提取封面和数据，请稍候…" : "正在自动提取封面和完整文案（首次约需 30 秒）…";
     sb.functions.invoke("extract-cover", { body: { url: url } })
       .then(function (res) {
         coverBusy = false;
@@ -791,7 +791,7 @@
     if (details) {
       if (copy) {
         details.classList.remove("hidden");
-        $("lab-copy-summary").textContent = "查看完整原文案（" + copy.length + " 字）";
+        $("lab-copy-summary").textContent = "查看完整文案（" + copy.length + " 字）";
         $("lab-full-copy").textContent = copy;
       } else {
         details.classList.add("hidden");
@@ -801,8 +801,8 @@
     var statusEl = $("lab-copy-status");
     if (statusEl && labMaterial === m) {
       statusEl.textContent = copy
-        ? "原文案已完整提取（" + copy.length + " 字），将自动带入拆解 Prompt。"
-        : "原文案正在自动提取，无需手动粘贴。";
+        ? "文案已就绪（" + copy.length + " 字），将自动带入拆解 Prompt。"
+        : "完整文案正在自动提取（首次约需 30 秒），无需手动粘贴。";
     }
   }
 
@@ -816,7 +816,7 @@
     var statusEl = $("lab-copy-status");
     var fixBtn = $("lab-fix-copy");
     if (fixBtn) fixBtn.classList.add("hidden");
-    if (statusEl) statusEl.textContent = "正在自动提取原文案…";
+    if (statusEl) statusEl.textContent = "正在自动提取完整文案（首次约需 30 秒）…";
     return sb.functions.invoke("extract-cover", { body: { url: m.link } }).then(function (res) {
       labCopyBusy = false;
       var d = res && res.data;
@@ -827,18 +827,18 @@
         if (inList) inList.copy_text = copy;
         sb.from("materials").update({ copy_text: copy }).eq("id", m.id).then(function (r) {
           if (r && r.error && statusEl && labMaterial === m) {
-            statusEl.textContent = "原文案已提取，但回填素材库失败：" + r.error.message;
+            statusEl.textContent = "文案已提取，但回填素材库失败：" + r.error.message;
           }
         });
         if (labMaterial === m) renderLabMaterial(m);
         return copy;
       }
-      if (statusEl && labMaterial === m) statusEl.textContent = "这条暂时没提取到原文案，可点「去重新提取」重试。";
+      if (statusEl && labMaterial === m) statusEl.textContent = "这条暂时没提取到文案，可点「去重新提取」重试。";
       if (fixBtn && labMaterial === m) fixBtn.classList.remove("hidden");
       return "";
     }).catch(function () {
       labCopyBusy = false;
-      if (statusEl && labMaterial === m) statusEl.textContent = "原文案提取失败，可点「去重新提取」重试。";
+      if (statusEl && labMaterial === m) statusEl.textContent = "文案提取失败，可点「去重新提取」重试。";
       if (fixBtn && labMaterial === m) fixBtn.classList.remove("hidden");
       return "";
     });

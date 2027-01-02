@@ -16,7 +16,7 @@
 <link rel="icon" type="image/png" sizes="96x96" href="favicon-96.png">
 <link rel="shortcut icon" href="favicon.ico">
 
-<link rel="stylesheet" href="style.css?v=8">
+<link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
 
@@ -213,7 +213,7 @@
     <div id="lab-material" class="lab-material"></div>
 
     <details id="lab-copy-details" class="lab-copy-details hidden">
-      <summary id="lab-copy-summary">查看完整原文案</summary>
+      <summary id="lab-copy-summary">查看完整文案</summary>
       <div id="lab-full-copy" class="lab-full-copy"></div>
     </details>
 
@@ -223,7 +223,7 @@
         <button id="lab-auto" class="btn btn-ghost" type="button" title="预留接口：后续接入 Supabase Edge Function 后启用">全自动拆解（待接入）</button>
         <button id="lab-fix-copy" class="btn btn-ghost hidden" type="button">去重新提取文案</button>
       </div>
-      <p id="lab-copy-status" class="hint-text">原文案会自动从链接提取并保存到素材库，无需手动粘贴。</p>
+      <p id="lab-copy-status" class="hint-text">完整文案（含章节要点）会自动从链接提取并保存到素材库，无需手动粘贴。</p>
       <p class="hint-text">复制 Prompt → 发给大模型 → 把返回的 JSON 粘贴到下方保存。</p>
     </div>
 
@@ -259,18 +259,18 @@
 
 <div id="toast" class="toast hidden"></div>
 
-<script src="supabase.js?v=8"></script>
-<script src="config.js?v=8"></script>
+<script src="supabase.js?v=9"></script>
+<script src="config.js?v=9"></script>
 <script src="vendor/xlsx.full.min.js"></script>
-<script src="app.js?v=8"></script>
+<script src="app.js?v=9"></script>
 <script>
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', function () {
     navigator.serviceWorker.register('./sw.js').then(function (reg) {
       try { reg.update(); } catch (e) {}
       navigator.serviceWorker.addEventListener('controllerchange', function () {
-        if (sessionStorage.getItem('sucaiku_sw_v8') !== '1') {
-          sessionStorage.setItem('sucaiku_sw_v8', '1');
+        if (sessionStorage.getItem('sucaiku_sw_v9') !== '1') {
+          sessionStorage.setItem('sucaiku_sw_v9', '1');
           location.reload();
         }
       });
