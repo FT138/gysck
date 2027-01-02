@@ -607,7 +607,20 @@ async function extractDouyin(rawUrl: string, forceTranscript = false): Promise<E
   const shareType = (resolved.includes("/note/") || resolved.includes("/slides/")) ? "note" : "video";
   const shareUrl = "https://www.iesdouyin.com/share/" + (shareType === "note" ? "note" : "video") + "/" + awemeId + "/";
 
-  const hasTimeline = (d: Record<string, unknown> | null) => Boolean(d && isTimelineCopy(buildDouyinCopy(d)));
+  // 需要逐字稿时直接走 Hyperbrowser（避免国内直连超时/失败浪费十几秒，也不重复消耗额度）
+  if (forceTranscript) {
+    const hbFast = await hyperbrowserDouyinMedia(awemeId, shareType);
+    if (hbFast.desc || hbFast.audioUrls.length || hbFast.cover) {
+      const baseFast: Extracted = {
+        cover: hbFast.cover,
+        title: (hbFast.desc || "").slice(0, 140),
+        copy_text: hbFast.chapterCopy || (hbFast.desc ? "视频简介：" + hbFast.desc : ""),
+        stats: hbFast.stats,
+        source: "hyperbrowser",
+      };
+      return enrichDouyinCopy(baseFast, awemeId, true, hbFast, shareType);
+    }
+  }
 
   // 第一层：分享页 _ROUTER_DATA
   let shared: Record<string, unknown> | null = null;
@@ -617,11 +630,11 @@ async function extractDouyin(rawUrl: string, forceTranscript = false): Promise<E
     if (rm) {
       const parsed = JSON.parse(rm[1]) as unknown;
       shared = findFirst(parsed, isAwemeDetail);
-      if (shared && !forceTranscript && hasTimeline(shared)) return normalizeAweme(shared);
+      if (shared && isTimelineCopy(buildDouyinCopy(shared))) return normalizeAweme(shared);
     }
   } catch { /* next layer */ }
 
-  // 第二层：官方 detail API
+  // 第二层：官方 detail API（快速尝试一次）
   const official = await fetchAwemeDetailById(awemeId, shareType);
   if (official) return enrichDouyinCopy(normalizeAweme(official), awemeId, forceTranscript, undefined, shareType);
   if (shared) return enrichDouyinCopy(normalizeAweme(shared), awemeId, forceTranscript, undefined, shareType);
@@ -733,7 +746,7 @@ Deno.serve(async (req: Request) => {
   let attempts = 0;
 
   // 抖音/小红书偶发网络抖动，最多重试 2 次
-  const maxAttempts = platform === "douyin" || platform === "xiaohongshu" ? 2 : 1;
+  const maxAttempts = forceTranscript ? 1 : (platform === "douyin" || platform === "xiaohongshu" ? 2 : 1);
   for (let i = 1; i <= maxAttempts; i++) {
     attempts = i;
     try {
